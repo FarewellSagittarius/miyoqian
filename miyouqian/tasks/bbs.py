@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .. import constants as c
 from ..auth.login import refresh_cookie_token
 from ..core import captcha, cookies, crypto
+from ..core import device as devicelib
 from ..core.http import ApiClient
 
 
@@ -36,7 +37,11 @@ class BbsTasks:
         skipped: list[str] = []
         self._add(messages, "== 米游币社区任务 ==")
         self._add(messages, "正在获取米游币任务状态")
-        state = self._task_state()
+        try:
+            state = self._task_state()
+        except Exception as exc:
+            self._add(messages, f"米游币任务状态请求异常: {exc}")
+            state = {}
         if not state:
             self._add(messages, "任务状态获取失败，请检查 cookie/stoken")
             return messages
@@ -46,9 +51,20 @@ class BbsTasks:
         task_flags = self._task_flags(state)
         possible_today = received + can_get
         self._add(messages, f"米游币今日进度：已获得 {received}，还可获得 {can_get}，预计总共可获得 {possible_today}")
-        if can_get == 0:
+        # 没勾选的任务记为跳过；账号没有某个任务或米游币已拿满时，已勾选且未确认完成的任务仍照常执行（用于获取社区经验），不算失败
+        has_pending_tasks = False
+        for key, flag, name in (("checkin", "sign", "社区签到"), ("read", "read", "看帖任务"), ("like", "like", "点赞任务"), ("share", "share", "分享任务")):
+            if not self.bbs_config.get(key, True):
+                skipped.append(f"{name}未开启")
+                self._add(messages, f"{name}未开启，跳过")
+            elif task_flags[flag]:
+                skipped.append(f"{name}已完成")
+                self._add(messages, f"{name}已完成，跳过")
+            else:
+                has_pending_tasks = True
+        if can_get == 0 and not has_pending_tasks:
             self._add(messages, f"今日任务已完成，今日已得 {received}，当前总计 {total}")
-            self._add(messages, f"米游币任务汇总：成功 0，失败 0，跳过 0，今日总共可获得 {possible_today}，实际已获得 {received}，本次新增 0")
+            self._add(messages, f"米游币任务汇总：成功 0，失败 0，跳过 {len(skipped)}，今日总共可获得 {possible_today}，实际已获得 {received}，本次新增 0")
             return messages
         if self.bbs_config.get("checkin", True) and not task_flags["sign"]:
             result = self._community_sign()
@@ -56,41 +72,37 @@ class BbsTasks:
             success.extend(result["success"])
             failed.extend(result["failed"])
             self._sleep()
-        elif task_flags["sign"]:
-            skipped.append("社区签到已完成")
-            self._add(messages, "社区签到已完成，跳过")
         interaction_plan = [
-            ("read", "read_num", "看帖", self._read),
-            ("like", "like_num", "点赞", self._like),
-            ("share", None, "分享", self._share),
+            ("read", "read_num", self._read),
+            ("like", "like_num", self._like),
+            ("share", None, self._share),
         ]
         needs_posts = any(
             self.bbs_config.get(flag, True) and not task_flags[flag]
-            for flag, _, _, _ in interaction_plan
+            for flag, _, _ in interaction_plan
         )
         if needs_posts:
             self._add(messages, "正在获取帖子列表")
-            posts = self._posts()
+            try:
+                posts = self._posts()
+            except Exception as exc:
+                self._add(messages, f"帖子列表请求异常: {exc}")
+                posts = []
             if posts:
-                for flag, num_key, label, action in interaction_plan:
+                for flag, num_key, action in interaction_plan:
                     if self.bbs_config.get(flag, True) and not task_flags[flag]:
                         limit = task_flags[num_key] if num_key else 1
                         result = action(posts[:limit])
                         messages.extend(result["messages"])
                         success.extend(result["success"])
                         failed.extend(result["failed"])
-                    elif self.bbs_config.get(flag, True) and task_flags[flag]:
-                        skipped.append(f"{label}已完成")
-                        self._add(messages, f"{label}任务已完成，跳过")
             else:
                 failed.append("获取帖子列表失败")
                 self._add(messages, "获取帖子列表失败，无法执行看帖/点赞/分享")
-        else:
-            for flag, _, label, _ in interaction_plan:
-                if self.bbs_config.get(flag, True) and task_flags[flag]:
-                    skipped.append(f"{label}已完成")
-                    self._add(messages, f"{label}任务已完成，跳过")
-        state = self._task_state() or state
+        try:
+            state = self._task_state() or state
+        except Exception as exc:
+            self._add(messages, f"米游币最终进度请求异常，沿用此前数据: {exc}")
         final_received = int(state.get("already_received_points") or received)
         final_can_get = max(possible_today - final_received, 0)
         final_total = int(state.get("total_points") or total)
@@ -120,11 +132,11 @@ class BbsTasks:
             "cookie": cookies.stoken_cookie(self.account),
             "x-rpc-client_type": "2",
             "x-rpc-app_version": c.BBS_VERSION,
-            "x-rpc-sys_version": "12",
+            "x-rpc-sys_version": devicelib.sys_version(self.device),
             "x-rpc-channel": "miyousheluodi",
             "x-rpc-device_id": str(self.device["id"]),
-            "x-rpc-device_name": str(self.device.get("name") or "Xiaomi MI 6"),
-            "x-rpc-device_model": str(self.device.get("model") or "Mi 6"),
+            "x-rpc-device_name": devicelib.device_name(self.device),
+            "x-rpc-device_model": devicelib.device_model(self.device),
             "x-rpc-h265_supported": "1",
             "Referer": "https://app.mihoyo.com",
             "Content-Type": "application/json; charset=UTF-8",
@@ -133,15 +145,17 @@ class BbsTasks:
             "x-rpc-csm_source": "home",
             "User-Agent": "okhttp/4.9.3",
         }
-        if self.device.get("fp"):
-            headers["x-rpc-device_fp"] = str(self.device["fp"])
+        # 没有可用的 fp 就不带这个头，不拿随机串顶替
+        device_fp = devicelib.effective_fp(self.device)
+        if device_fp:
+            headers["x-rpc-device_fp"] = device_fp
         return headers
 
     def _web_headers(self) -> dict[str, str]:
         return {
             "Accept": "application/json, text/plain, */*",
             "Origin": "https://webstatic.mihoyo.com",
-            "User-Agent": c.DEFAULT_MOBILE_UA,
+            "User-Agent": devicelib.mobile_ua(self.device),
             "Referer": "https://webstatic.mihoyo.com",
             "Accept-Language": "zh-CN,en-US;q=0.8",
             "X-Requested-With": "com.mihoyo.hyperion",
@@ -155,7 +169,7 @@ class BbsTasks:
             headers=self._web_headers(),
         )
         if data.get("retcode") == -100 and not retried:
-            if refresh_cookie_token(self.client, self.account):
+            if refresh_cookie_token(self.client, self.account, self.device):
                 return self._task_state(retried=True)
         return data.get("data", {}) if data.get("retcode") == 0 else {}
 
@@ -188,31 +202,43 @@ class BbsTasks:
             forum = c.BBS_FORUMS.get(int(forum_id))
             if not forum:
                 continue
-            self._add(messages, f"正在进行{forum['name']}社区签到")
-            body = json.dumps({"gids": forum["id"]}, separators=(",", ":"))
-            headers["DS"] = crypto.ds_x6(body=body)
-            data = self.client.post_json(c.BBS_SIGN_URL, content=body, headers=headers)
-            if data.get("retcode") == 0:
-                self._add(messages, f"{forum['name']} 社区签到成功")
-                success.append(f"{forum['name']}社区签到")
-            elif data.get("retcode") == 1034:
-                retry_data = self._retry_bbs_captcha_request(
-                    messages,
-                    "社区签到",
-                    lambda challenge: self._community_sign_once(headers, body, challenge),
-                )
-                if retry_data.get("retcode") == 0:
+            try:
+                self._add(messages, f"正在进行{forum['name']}社区签到")
+                body = json.dumps({"gids": forum["id"]}, separators=(",", ":"))
+                headers["DS"] = crypto.ds_x6(body=body)
+                data = self.client.post_json(c.BBS_SIGN_URL, content=body, headers=headers)
+                if data.get("retcode") == 0:
                     self._add(messages, f"{forum['name']} 社区签到成功")
                     success.append(f"{forum['name']}社区签到")
-                elif not captcha.is_enabled(self.config):
-                    self._add(messages, f"{forum['name']} 社区签到触发验证码，已跳过")
-                    failed.append(f"{forum['name']}社区签到触发验证码")
+                elif data.get("retcode") == 1008:
+                    self._add(messages, f"{forum['name']} 社区签到成功（今日已签到）")
+                    success.append(f"{forum['name']}社区签到")
+                elif data.get("retcode") == 1034:
+                    retry_data = self._retry_bbs_captcha_request(
+                        messages,
+                        "社区签到",
+                        lambda challenge: self._community_sign_once(headers, body, challenge),
+                    )
+                    if retry_data.get("retcode") == 0:
+                        self._add(messages, f"{forum['name']} 社区签到成功")
+                        success.append(f"{forum['name']}社区签到")
+                    elif retry_data.get("retcode") == 1008:
+                        self._add(messages, f"{forum['name']} 社区签到成功（今日已签到）")
+                        success.append(f"{forum['name']}社区签到")
+                    elif not captcha.is_enabled(self.config):
+                        self._add(messages, f"{forum['name']} 社区签到触发验证码，已跳过")
+                        failed.append(f"{forum['name']}社区签到触发验证码")
+                    else:
+                        reason = str(retry_data.get("message") or "未知错误")
+                        self._add(messages, f"{forum['name']} 社区签到验证码重试失败: {reason}")
+                        failed.append(f"{forum['name']}社区签到触发验证码")
                 else:
-                    reason = str(retry_data.get("message") or "未知错误")
-                    self._add(messages, f"{forum['name']} 社区签到验证码重试失败: {reason}")
-                    failed.append(f"{forum['name']}社区签到触发验证码")
-            else:
-                reason = str(data.get("message") or "未知错误")
+                    reason = str(data.get("message") or "未知错误")
+                    self._add(messages, f"{forum['name']} 社区签到失败: {reason}")
+                    failed.append(f"{forum['name']}社区签到 {reason}")
+            except Exception as exc:
+                # 单个条目的网络异常只记为失败，不能连累后面的条目和任务
+                reason = f"请求异常: {exc}"
                 self._add(messages, f"{forum['name']} 社区签到失败: {reason}")
                 failed.append(f"{forum['name']}社区签到 {reason}")
             self._sleep()
@@ -252,13 +278,19 @@ class BbsTasks:
         success: list[str] = []
         failed: list[str] = []
         for post_id, title, _gids in posts:
-            self._add(messages, f"正在浏览: {title}")
-            data = self.client.get_json(c.BBS_DETAIL_URL, params={"post_id": post_id}, headers=self._headers())
-            if data.get("message") == "OK":
-                self._add(messages, f"阅读成功: {title}")
-                success.append(f"看帖 {title}")
-            else:
-                reason = str(data.get("message") or "未知错误")
+            try:
+                self._add(messages, f"正在浏览: {title}")
+                data = self.client.get_json(c.BBS_DETAIL_URL, params={"post_id": post_id}, headers=self._headers())
+                if data.get("message") == "OK":
+                    self._add(messages, f"阅读成功: {title}")
+                    success.append(f"看帖 {title}")
+                else:
+                    reason = str(data.get("message") or "未知错误")
+                    self._add(messages, f"阅读失败: {title} ({reason})")
+                    failed.append(f"看帖 {title} {reason}")
+            except Exception as exc:
+                # 单个条目的网络异常只记为失败，不能连累后面的条目和任务
+                reason = f"请求异常: {exc}"
                 self._add(messages, f"阅读失败: {title} ({reason})")
                 failed.append(f"看帖 {title} {reason}")
             self._sleep()
@@ -269,30 +301,14 @@ class BbsTasks:
         success: list[str] = []
         failed: list[str] = []
         for post_id, title, gids in posts:
-            self._add(messages, f"正在点赞: {title}")
-            data = self.client.post_json(
-                c.BBS_LIKE_URL,
-                json={"post_id": post_id, "is_cancel": False, "gids": gids},
-                headers=self._headers(),
-            )
-            if data.get("message") == "OK":
-                self._add(messages, f"点赞成功: {title}")
-                success.append(f"点赞 {title}")
-                if self.bbs_config.get("cancel_like", True):
-                    self._sleep()
-                    self._add(messages, f"正在取消点赞: {title}")
-                    self.client.post_json(
-                        c.BBS_LIKE_URL,
-                        json={"post_id": post_id, "is_cancel": True, "gids": gids},
-                        headers=self._headers(),
-                    )
-            elif data.get("retcode") == 1034:
-                retry_data = self._retry_bbs_captcha_request(
-                    messages,
-                    "点赞",
-                    lambda challenge: self._like_once(post_id, gids, challenge),
+            try:
+                self._add(messages, f"正在点赞: {title}")
+                data = self.client.post_json(
+                    c.BBS_LIKE_URL,
+                    json={"post_id": post_id, "is_cancel": False, "gids": gids},
+                    headers=self._headers(),
                 )
-                if retry_data.get("message") == "OK":
+                if data.get("message") == "OK":
                     self._add(messages, f"点赞成功: {title}")
                     success.append(f"点赞 {title}")
                     if self.bbs_config.get("cancel_like", True):
@@ -303,17 +319,43 @@ class BbsTasks:
                             json={"post_id": post_id, "is_cancel": True, "gids": gids},
                             headers=self._headers(),
                         )
-                elif not captcha.is_enabled(self.config):
-                    self._add(messages, f"点赞触发验证码，已跳过: {title}")
-                    failed.append(f"点赞 {title} 触发验证码")
+                elif data.get("retcode") == 1034:
+                    retry_data = self._retry_bbs_captcha_request(
+                        messages,
+                        "点赞",
+                        lambda challenge: self._like_once(post_id, gids, challenge),
+                    )
+                    if retry_data.get("message") == "OK":
+                        self._add(messages, f"点赞成功: {title}")
+                        success.append(f"点赞 {title}")
+                        if self.bbs_config.get("cancel_like", True):
+                            self._sleep()
+                            self._add(messages, f"正在取消点赞: {title}")
+                            self.client.post_json(
+                                c.BBS_LIKE_URL,
+                                json={"post_id": post_id, "is_cancel": True, "gids": gids},
+                                headers=self._headers(),
+                            )
+                    elif not captcha.is_enabled(self.config):
+                        self._add(messages, f"点赞触发验证码，已跳过: {title}")
+                        failed.append(f"点赞 {title} 触发验证码")
+                    else:
+                        reason = str(retry_data.get("message") or "未知错误")
+                        self._add(messages, f"点赞验证码重试失败: {title} ({reason})")
+                        failed.append(f"点赞 {title} 触发验证码")
                 else:
-                    reason = str(retry_data.get("message") or "未知错误")
-                    self._add(messages, f"点赞验证码重试失败: {title} ({reason})")
-                    failed.append(f"点赞 {title} 触发验证码")
-            else:
-                reason = str(data.get("message") or "未知错误")
-                self._add(messages, f"点赞失败: {title} ({reason})")
-                failed.append(f"点赞 {title} {reason}")
+                    reason = str(data.get("message") or "未知错误")
+                    self._add(messages, f"点赞失败: {title} ({reason})")
+                    failed.append(f"点赞 {title} {reason}")
+            except Exception as exc:
+                # 单个条目的网络异常只记为失败，不能连累后面的条目和任务
+                reason = f"请求异常: {exc}"
+                if f"点赞 {title}" in success:
+                    # 点赞已经成功，只是取消点赞时网络异常，不影响米游币
+                    self._add(messages, f"取消点赞异常: {title} ({reason})")
+                else:
+                    self._add(messages, f"点赞失败: {title} ({reason})")
+                    failed.append(f"点赞 {title} {reason}")
             self._sleep()
         return {"messages": messages, "success": success, "failed": failed}
 
@@ -322,17 +364,23 @@ class BbsTasks:
         success: list[str] = []
         failed: list[str] = []
         for post_id, title, _gids in posts:
-            self._add(messages, f"正在分享: {title}")
-            data = self.client.get_json(
-                c.BBS_SHARE_URL,
-                params={"entity_id": post_id, "entity_type": 1},
-                headers=self._web_headers(),
-            )
-            if data.get("message") == "OK":
-                self._add(messages, f"分享成功: {title}")
-                success.append(f"分享 {title}")
-            else:
-                reason = str(data.get("message") or "未知错误")
+            try:
+                self._add(messages, f"正在分享: {title}")
+                data = self.client.get_json(
+                    c.BBS_SHARE_URL,
+                    params={"entity_id": post_id, "entity_type": 1},
+                    headers=self._headers(),
+                )
+                if data.get("message") == "OK":
+                    self._add(messages, f"分享成功: {title}")
+                    success.append(f"分享 {title}")
+                else:
+                    reason = str(data.get("message") or "未知错误")
+                    self._add(messages, f"分享失败: {title} ({reason})")
+                    failed.append(f"分享 {title} {reason}")
+            except Exception as exc:
+                # 单个条目的网络异常只记为失败，不能连累后面的条目和任务
+                reason = f"请求异常: {exc}"
                 self._add(messages, f"分享失败: {title} ({reason})")
                 failed.append(f"分享 {title} {reason}")
             self._sleep()
@@ -374,7 +422,7 @@ class BbsTasks:
                 last_data = {"retcode": 1034, "message": "验证码处理失败"}
                 continue
             last_data = request(challenge)
-            if last_data.get("retcode") == 0 or last_data.get("message") == "OK":
+            if last_data.get("retcode") in (0, 1008) or last_data.get("message") == "OK":
                 return last_data
             if attempt < max_retries:
                 self._add(messages, f"{scene}验证码提交失败，准备重新获取验证码")

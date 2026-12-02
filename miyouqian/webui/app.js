@@ -20,18 +20,80 @@ const cloudGameOptions = [
 
 const pushChannelOptions = [
   ["pushplus", "pushplus"],
+  ["serverchan", "Server酱³"],
   ["telegram", "Telegram"],
   ["dingrobot", "钉钉机器人"],
   ["feishubot", "飞书机器人"],
   ["wecombot", "企业微信机器人"],
   ["email", "邮箱"],
-  ["qq", "QQ推送"]
+  ["qq", "QQ推送"],
+  ["qqbot", "QQ机器人（QQ开放平台）"],
+  ["gotify", "Gotify"],
+  ["meow", "MeoW"],
 ];
 
-const captchaChannelOptions = [["damagou", "打码狗(成本≈0.01元/次)"]];
-const bbsInteractionDisabledReason =
-  "米游社改版，社区互动已无法获取米游币，待新获取方式更新~";
+// 通道图标放在 /assets/push/，文件名和通道 provider 一一对应
+const pushChannelIconFiles = {
+  pushplus: "pushplus.png",
+  serverchan: "serverchan.png",
+  telegram: "telegram.svg",
+  dingrobot: "dingtalk.png",
+  feishubot: "feishu.png",
+  wecombot: "wecom.png",
+  email: "email.svg",
+  qq: "qq.svg",
+  qqbot: "qqbot.svg",
+  gotify: "gotify.png",
+  meow: "meow.png",
+};
 
+// 通道字段的默认值：取值等于默认值不算「已配置」。
+// 和后端 config.py 的 PUSH_CHANNEL_DEFAULTS 一一对应（这里的值统一是字符串），测试会校验两边一致
+const pushChannelDefaults = {
+  qqbot: { message_format: "text" },
+  qq: { protocol: "nap" },
+  gotify: { priority: "5" },
+};
+
+// 取值非空且不等于默认值，才算用户配置过这个字段。
+// 数字 0 是有效取值；布尔 false（如 plain_text 的默认值）当作没填
+function pushFieldConfigured(channel, key) {
+  const raw = channel[key];
+  const value = raw === false ? "" : String(raw ?? "").trim();
+  return value !== "" && value !== pushChannelDefaults[channel.provider]?.[key];
+}
+
+// 供测试断言渠道清单和默认值；应用自身不读这些导出
+if (typeof globalThis !== "undefined") {
+  globalThis.__myqPushChannelOptions = pushChannelOptions;
+  globalThis.__myqPushChannelDefaults = pushChannelDefaults;
+}
+
+const captchaChannelOptions = [
+  ["damagou", "打码狗(成本≈0.01元/次)"],
+  ["custom", "自定义接口"],
+];
+const customCaptchaDocUrl = "/custom-captcha-api.md";
+let customCaptchaDocText = "";
+
+const bbsForumOptions = [
+  ["5", "大别野"],
+  ["2", "原神"],
+  ["6", "崩坏：星穹铁道"],
+  ["8", "绝区零"],
+  ["1", "崩坏3"],
+  ["3", "崩坏学园2"],
+  ["4", "未定事件簿"],
+  ["9", "崩坏：因缘精灵"]
+];
+const defaultBbsForums = ["5", "2"];
+
+// 任务配置里的三个模块，和推送通道一样用按钮 + 弹窗
+const taskModules = [
+  ["game", "游戏社区签到"],
+  ["cloud", "云游戏签到"],
+  ["bbs", "米游币任务"],
+];
 let config = null;
 let toastTimer = null;
 let autoSaveTimer = null;
@@ -43,22 +105,47 @@ let loginCountdownTimer = null;
 let loginErrorCollapseTimer = null;
 let editingAccountIndex = null;
 let expandedCloudAccounts = new Set();
-let editingPushProviders = new Set();
+let pushModalProvider = null; // 当前在弹窗里配置的推送通道，null 表示弹窗关闭
+let pushModalEl = null;       // 弹窗遮罩层元素
+let pushModalDraft = null;    // 弹窗里还没保存的输入；点「保存」前不写进 config
+let taskModalKind = null;     // 当前在弹窗里配置的任务（game / cloud / bbs）
+let taskModalEl = null;
+let qqBindState = null;
+let qqBindTimer = null;
+let qqBindTarget = "";
+let qqBindRestored = false;
 let editingCaptchaProviders = new Set();
 let logsPinnedToBottom = true;
 let activeView = "dashboard";
-let shopGoods = [];
-let shopGames = [{ key: "", name: "全部分区" }];
-let shopSelectedGame = "";
-let shopOpenPlans = new Set();
-let shopRunningProgress = {};
-let shopRequestInFlight = false;
-let shopGoodsLoading = false;
-let shopGoodsLoadSeq = 0;
-let shopExchangeNowGoodsId = "";
-let shopPlanAddressCache = new Map();
-let shopCurrentPage = 1;          // 当前页码，从1开始
-const SHOP_PAGE_SIZE = 5;        // 每页显示商品数
+const ACCOUNTS_VISIBLE = 3;      // 账号栏最多同时露出几个账号，其余在列表里滚动
+const PANEL_STATE_KEY = "miyouqian.panels";
+const GITHUB_REPO_URL = "https://github.com/Marchen-orz/MiyoQian";
+const STAR_PROMPT_KEY = "miyouqian.starPrompt";
+const STAR_FIRST_CHECKIN_DELAY_MS = 1500;           // 首次执行签到完成后延迟 1.5 秒弹出
+const STAR_REVISIT_DELAY_MS = 30 * 1000;            // 后续下次进入管理界面延迟 30 秒弹出
+const STAR_MIN_REVISIT_GAP_MS = 5 * 60 * 1000;      // 防抖：刚关闭后短时间内刷新页面不重复弹
+let starPromptTimer = null;
+let starPromptShownThisVisit = false;
+let starPromptStatusInitialized = false;
+let lastSchedulerRunning = false;
+let lastSchedulerRunAt = "";
+const LOG_PANEL_GAP = 24;        // 日志栏贴着窗口底部时留的边距
+const LOG_PANEL_TOP = 16;        // 同 CSS 里 .side-column 的 sticky top
+let logFitQueued = false;
+const DEFAULT_AVATAR = "/assets/paimon-avatar-192.webp";
+let accountAvatars = {};         // 账号 UID -> 米游社头像地址，取到才有
+const avatarRequested = new Set(); // 已经问过后端的 UID，一次打开页面只问一次
+let deviceInfo = null;           // GET /api/device 的结果，没取到是 null
+let deviceError = "";            // 读取设备信息失败的原因
+let deviceBusy = "";             // 正在进行的操作（fp / import / reset），空表示空闲
+let deviceImportDraft = "";      // 导入框里还没提交的文字，面板重绘时保留
+let updateState = null;          // GET /api/update/status 的结果
+let updateError = "";            // 读取或检查更新失败的原因
+let updateBusy = "";             // 正在进行的操作（check / apply），空表示空闲
+let updatePollTimer = null;
+let updateRestartTimer = null;
+let updateStartupSynced = false;
+
 
 const $ = (id) => document.getElementById(id);
 
@@ -84,7 +171,7 @@ function showToast(message) {
   toast.textContent = message;
   toast.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove("show"), 2200);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), Math.min(15000, Math.max(2600, String(message).length * 90)));
 }
 
 async function loadConfig() {
@@ -93,8 +180,11 @@ async function loadConfig() {
     ...account,
     _draft: false,
   }));
+  shopMetaCache.clear();
   renderConfig();
   loadAllPlanAddresses();
+  loadDevice();
+  loadUpdateStatus();
 }
 
 function renderConfig() {
@@ -103,35 +193,29 @@ function renderConfig() {
   $("scheduleJitter").value = config.schedule?.jitter_minutes ?? 45;
   $("runOnStart").checked = Boolean(config.schedule?.run_on_start ?? false);
 
-  $("gameCheckin").checked = Boolean(config.features?.game_checkin ?? true);
-  $("cloudGameCheckin").checked = Boolean(
-    config.features?.cloud_game_checkin ?? false,
-  );
-  $("bbsTasks").checked = Boolean(config.features?.bbs_tasks ?? false);
-  $("bbsCheckin").checked = Boolean(config.bbs?.checkin ?? true);
-  $("bbsRead").checked = false;
-  $("bbsLike").checked = false;
-  $("bbsShare").checked = false;
-  setBbsInteractionDisabled();
-
-  $("pushErrorOnly").checked = Boolean(config.push?.error_only ?? false);
   $("captchaMaxRetries").value = config.captcha?.max_retries ?? 3;
+  // 任务开关都在「任务配置」的弹窗里，这里刷新按钮和（如果开着的）弹窗内容
+  renderTaskButtons();
   renderGames();
   renderCloudGames();
+  renderBbsForums();
   renderPushChannels();
   renderCaptchaChannels();
   updateTaskDependencyState();
+  renderTaskModalBody();
   renderAccounts();
   renderShopConfig();
 }
 
 function renderGames() {
+  const host = $("gameChips");
+  if (!host) return;
   const enabled = new Set(config.games?.enabled || []);
-  $("gameChips").innerHTML = gameOptions
+  host.innerHTML = gameOptions
     .map(
       ([key, label]) => `
-        <label class="chip">
-          <input type="checkbox" data-game="${key}" data-autosave ${enabled.has(key) ? "checked" : ""} />
+        <label class="choice-toggle">
+          <input type="checkbox" data-game="${key}" ${enabled.has(key) ? "checked" : ""} />
           <span>${label}</span>
         </label>
       `,
@@ -141,13 +225,15 @@ function renderGames() {
 }
 
 function renderCloudGames() {
+  const host = $("cloudGameChips");
+  if (!host) return;
   const enabled = new Set(config.cloud_games?.enabled || []);
-  $("cloudGameChips").innerHTML = cloudGameOptions
+  host.innerHTML = cloudGameOptions
     .map(([key, label, disabled, reason]) => {
       const title = reason ? ` title="${escapeAttr(reason)}"` : "";
       return `
-        <label class="chip ${disabled ? "disabled" : ""}"${title}>
-          <input type="checkbox" data-cloud-game="${key}" data-autosave ${enabled.has(key) ? "checked" : ""} ${disabled ? 'data-cloud-game-disabled="1" disabled' : ""} />
+        <label class="choice-toggle ${disabled ? "is-disabled" : ""}"${title}>
+          <input type="checkbox" data-cloud-game="${key}" ${enabled.has(key) ? "checked" : ""} ${disabled ? 'data-cloud-game-disabled="1" disabled' : ""} />
           <span>${label}</span>
         </label>
       `;
@@ -156,23 +242,53 @@ function renderCloudGames() {
   updateTaskDependencyState();
 }
 
+function renderBbsForums() {
+  const host = $("bbsForumChips");
+  if (!host) return;
+  const enabled = new Set(
+      (config.bbs?.forums || defaultBbsForums).map((id) => String(id)),
+  );
+  host.innerHTML = bbsForumOptions
+      .map(
+          ([key, label]) => `
+        <label class="choice-toggle">
+          <input type="checkbox" data-bbs-forum="${key}" ${enabled.has(key) ? "checked" : ""} />
+          <span>${label}</span>
+        </label>
+      `,
+      )
+      .join("");
+  updateTaskDependencyState();
+}
+
+// 任务开关只在弹窗里存在；关掉对应开关时把下面的选项置灰
 function updateTaskDependencyState() {
-  const gameEnabled = $("gameCheckin").checked;
-  const cloudEnabled = $("cloudGameCheckin").checked;
-  const bbsEnabled = $("bbsTasks").checked;
-  setTaskGroupDisabled("gameTaskGroup", "[data-game]", !gameEnabled);
-  setTaskGroupDisabled(
-    "cloudGameTaskGroup",
-    "[data-cloud-game]:not([data-cloud-game-disabled])",
-    !cloudEnabled,
-  );
+  const gameToggle = $("gameCheckin");
+  const cloudToggle = $("cloudGameCheckin");
+  const bbsToggle = $("bbsTasks");
+
+  if (gameToggle) {
+    setTaskGroupDisabled("gameTaskGroup", "[data-game]", !gameToggle.checked);
+  }
+  if (cloudToggle) {
+    setTaskGroupDisabled(
+      "cloudGameTaskGroup",
+      "[data-cloud-game]:not([data-cloud-game-disabled])",
+      !cloudToggle.checked,
+    );
+  }
+  if (bbsToggle) {
+    setTaskGroupDisabled(
+      "bbsTaskGroup",
+      "#bbsCheckin, #bbsRead, #bbsLike, #bbsShare",
+      !bbsToggle.checked,
+    );
+    // 看帖 / 点赞 / 分享也要用版块列表，所以只要米游币任务开着就显示
+    $("bbsForumChips")?.classList.toggle("is-hidden", !bbsToggle.checked);
+    setTaskGroupDisabled("bbsTaskGroup", "[data-bbs-forum]", !bbsToggle.checked);
+  }
+
   updateAccountCloudGameInputs();
-  setTaskGroupDisabled(
-    "bbsTaskGroup",
-    "#bbsCheckin",
-    !bbsEnabled,
-  );
-  setBbsInteractionDisabled();
 }
 
 function setTaskGroupDisabled(groupId, selector, disabled) {
@@ -184,17 +300,48 @@ function setTaskGroupDisabled(groupId, selector, disabled) {
   });
 }
 
-function setBbsInteractionDisabled() {
-  ["bbsRead", "bbsLike", "bbsShare"].forEach((id) => {
-    const input = $(id);
-    if (!input) return;
-    input.checked = false;
-    input.disabled = true;
-    const row = input.closest(".check-row");
-    if (row) {
-      row.classList.add("disabled");
-      row.title = bbsInteractionDisabledReason;
-    }
+function taskModuleLabel(kind) {
+  const item = taskModules.find(([key]) => key === kind);
+  return item ? item[1] : kind;
+}
+
+function taskModuleEnabled(kind) {
+  if (kind === "game") return Boolean(config.features?.game_checkin ?? true);
+  if (kind === "cloud") {
+    return Boolean(config.features?.cloud_game_checkin ?? false);
+  }
+  return Boolean(config.features?.bbs_tasks ?? false);
+}
+
+function taskModuleStateText(kind) {
+  if (!taskModuleEnabled(kind)) return "已关闭";
+  if (kind === "game") {
+    return `已启用 · ${(config.games?.enabled || []).length} 个游戏`;
+  }
+  if (kind === "cloud") {
+    return `已启用 · ${(config.cloud_games?.enabled || []).length} 个云游戏`;
+  }
+  const forums = (config.bbs?.forums || defaultBbsForums).length;
+  return `已启用 · ${forums} 个版块`;
+}
+
+function renderTaskButtons() {
+  const host = $("taskButtons");
+  if (!host) return;
+  host.innerHTML = taskModules
+    .map(([kind, label]) => {
+      const classes = ["choice-button"];
+      if (taskModuleEnabled(kind)) classes.push("is-on");
+      return `
+        <button class="${classes.join(" ")}" type="button" data-open-task="${kind}" title="配置${escapeAttr(label)}">
+          <span class="choice-button-name">${escapeHtml(label)}</span>
+          <span class="choice-button-state">${taskModuleStateText(kind)}</span>
+        </button>
+      `;
+    })
+    .join("");
+  host.querySelectorAll("[data-open-task]").forEach((button) => {
+    button.addEventListener("click", () => openTaskModal(button.dataset.openTask));
   });
 }
 
@@ -208,109 +355,511 @@ function updateAccountCloudGameInputs() {
   });
 }
 
+function pushChannelLabel(provider) {
+  const option = pushChannelOptions.find(([key]) => key === provider);
+  return option ? option[1] : provider;
+}
+
+// 图标只是装饰，名字已经写在旁边，所以 alt 留空
+function pushChannelIcon(provider) {
+  const file = pushChannelIconFiles[provider];
+  if (!file) return "";
+  return `<img class="channel-icon" src="/assets/push/${file}" alt="" width="24" height="24" />`;
+}
+
+function pushChannelStateText(channel) {
+  if (channel?.enable) return "已启用";
+  return hasPushChannelConfig(channel) ? "已关闭" : "未配置";
+}
+
 function renderPushChannels() {
-  const channels = config.push?.channels || [];
   const byProvider = new Map(
-    channels.map((channel) => [channel.provider, channel]),
+    (config.push?.channels || []).map((channel) => [channel.provider, channel]),
   );
+  // 每个通道只占一个按钮，点开后在弹窗里填写参数
   $("pushChannels").innerHTML = pushChannelOptions
     .map(([provider, label]) => {
       const channel = byProvider.get(provider);
-      const enabled = Boolean(channel?.enable);
-      const editing = editingPushProviders.has(provider);
-      const configured = hasPushChannelConfig(channel);
+      const icon = pushChannelIcon(provider);
+      const classes = ["choice-button"];
+      if (icon) classes.push("has-icon");
+      if (channel?.enable) {
+        classes.push("is-on");
+      } else if (hasPushChannelConfig(channel)) {
+        classes.push("is-configured");
+      }
       return `
-        <div class="push-channel" data-push-provider="${provider}">
-          <div class="push-channel-main">
-            <label class="check-row push-channel-toggle">
-              <input type="checkbox" data-push-toggle="${provider}" ${enabled ? "checked" : ""} />
-              <span>${label}</span>
-            </label>
-            <div class="push-channel-actions">
-              ${
-                configured && !editing
-                  ? `<button class="ghost icon-only" type="button" data-edit-push="${provider}" title="编辑${label}配置">
-                      <svg><use href="#i-edit"></use></svg>
-                    </button>`
-                  : ""
-              }
-              ${
-                editing
-                  ? `<button class="primary" type="button" data-save-push="${provider}" title="保存${label}配置">
-                      <svg><use href="#i-save"></use></svg>
-                      <span>保存</span>
-                    </button>`
-                  : ""
-              }
-            </div>
-          </div>
-          ${editing ? pushChannelFields(provider, channel || emptyPushChannel(provider)) : pushChannelHiddenFields(channel)}
-        </div>
+        <button class="${classes.join(" ")}" type="button" data-open-push="${provider}" title="配置${escapeAttr(label)}">
+          ${icon}
+          <span class="choice-button-name">${escapeHtml(label)}</span>
+          <span class="choice-button-state">${pushChannelStateText(channel)}</span>
+        </button>
       `;
     })
     .join("");
-  bindPushChannelEvents();
+  renderPushChannelModal();
+  document.querySelectorAll("[data-open-push]").forEach((button) => {
+    button.addEventListener("click", () =>
+      openPushChannelModal(button.dataset.openPush),
+    );
+  });
+  lockQqBotFieldsWhileBinding();
+  loadQqBindState();
 }
 
-function bindPushChannelEvents() {
-  document.querySelectorAll("[data-push-toggle]").forEach((input) => {
-    input.addEventListener("change", () => {
-      collectConfig();
-      const provider = input.dataset.pushToggle;
-      if (input.checked) {
-        const existingChannel = findPushChannel(provider);
-        upsertPushChannel({
-          ...emptyPushChannel(provider),
-          ...(existingChannel || {}),
-          enable: true,
-        });
-        if (!hasPushChannelConfig(existingChannel)) {
-          editingPushProviders.add(provider);
-        } else {
-          editingPushProviders.delete(provider);
-          autoSaveConfig()
-            .then(() => showToast("推送通道已启用"))
-            .catch((error) => showToast(error.message));
-        }
-        renderPushChannels();
-        return;
-      }
-      upsertPushChannel({
-        ...emptyPushChannel(provider),
-        ...(findPushChannel(provider) || {}),
-        enable: false,
-      });
-      editingPushProviders.delete(provider);
-      renderPushChannels();
-      autoSaveConfig()
-        .then(() => showToast("推送通道已关闭"))
-        .catch((error) => showToast(error.message));
-    });
+// 绑定期间会往配置里回写 OpenID 并重新拉配置，这期间不允许改字段，避免改动被覆盖
+function lockQqBotFieldsWhileBinding() {
+  const row = document.querySelector('[data-push-provider="qqbot"]');
+  if (!row) return;
+  const lock = Boolean(qqBindState?.running);
+  row.querySelectorAll("[data-push-field]").forEach((field) => {
+    field.disabled = lock;
   });
-  document.querySelectorAll("[data-edit-push]").forEach((button) => {
+}
+
+// 刷新页面时把服务端记住的绑定进度接回来，避免重复点绑定。
+// 只在每次启动 / 发起绑定时查一次：这个函数会被 renderPushChannels 调用，
+// 而它自己又会触发重画，不加这个标记就会无限递归。
+async function loadQqBindState() {
+  if (qqBindRestored) return;
+  qqBindRestored = true;
+  try {
+    const state = await api("/api/qqbot/bind/status");
+    if (!state.running) return;
+    qqBindState = state;
+    qqBindTarget = state.target || "";
+    // 绑定进度只有 qqbot 的弹窗里能展示，恢复进度时顺手把弹窗打开
+    openPushChannelModal("qqbot");
+    scheduleQqBindPoll();
+  } catch (error) {
+    // 拿不到状态不影响其他功能，用户重新点一次绑定即可
+  }
+}
+
+function bindQqBindEvents() {
+  document.querySelectorAll("[data-qqbind]").forEach((button) => {
     button.addEventListener("click", () => {
-      collectConfig();
-      editingPushProviders.add(button.dataset.editPush);
-      renderPushChannels();
+      startQqBind(button.dataset.qqbind).catch((error) => showToast(error.message));
     });
   });
-  document.querySelectorAll("[data-save-push]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      try {
-        collectConfig();
-        editingPushProviders.delete(button.dataset.savePush);
-        await saveConfig("推送通道已保存");
-      } catch (error) {
-        showToast(error.message);
-      }
+  document.querySelectorAll("[data-qqbind-cancel]").forEach((button) => {
+    button.addEventListener("click", () => {
+      cancelQqBind().catch((error) => showToast(error.message));
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// 推送通道弹窗：一个通道就是一个按钮，点开后在这里填写参数并保存
+// ---------------------------------------------------------------------------
+function openPushChannelModal(provider) {
+  if (!provider) return;
+  if (pushModalEl) closePushChannelModal();
+  if (taskModalEl) closeTaskModal();
+  const channel = findPushChannel(provider);
+  const label = pushChannelLabel(provider);
+  pushModalProvider = provider;
+  pushModalDraft = channel ? { ...channel } : null;
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-card choice-dialog" data-push-provider="${escapeAttr(provider)}" role="dialog" aria-modal="true" aria-labelledby="pushChannelModalTitle">
+      <div class="modal-head">
+        <div>
+          <strong class="channel-title" id="pushChannelModalTitle">${pushChannelIcon(provider)}<span>${escapeHtml(label)}</span></strong>
+          <p data-push-modal-state>${pushChannelStateText(channel)}</p>
+        </div>
+        <button class="ghost icon-only" type="button" data-push-modal-close title="关闭">
+          <svg><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div class="push-channel-modal-flags">
+        <label class="check-row push-channel-enable">
+          <input type="checkbox" data-push-toggle="${escapeAttr(provider)}" ${channel?.enable ? "checked" : ""} />
+          <span>启用此通道</span>
+        </label>
+        <label class="check-row push-channel-enable" title="所有推送通道共用这个开关">
+          <input type="checkbox" data-push-error-only ${config.push?.error_only ? "checked" : ""} />
+          <span>仅失败时推送</span>
+        </label>
+      </div>
+      <div class="choice-modal-body" data-push-modal-body></div>
+      <div class="modal-actions push-channel-modal-actions">
+        <button class="ghost" type="button" data-push-modal-test title="只测试当前这个通道，不触发其它渠道（无需保存或启用）">
+          <svg><use href="#i-play"></use></svg>
+          <span>测试推送</span>
+        </button>
+        <div class="push-channel-modal-buttons">
+          <button class="ghost" type="button" data-push-modal-close>取消</button>
+          <button class="primary" type="button" data-push-modal-save>
+            <svg><use href="#i-save"></use></svg>
+            <span>保存</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  const toast = document.querySelector(".toast");
+  document.body.insertBefore(overlay, toast || null);
+  pushModalEl = overlay;
+  closeOnBackdropClick(overlay, closePushChannelModal);
+  overlay.querySelectorAll("[data-push-modal-close]").forEach((button) => {
+    button.addEventListener("click", () => closePushChannelModal());
+  });
+  overlay
+    .querySelector("[data-push-modal-save]")
+    .addEventListener("click", () => {
+      savePushChannel().catch((error) => showToast(error.message));
+    });
+  overlay
+    .querySelector("[data-push-modal-test]")
+    .addEventListener("click", (event) => {
+      testPushChannel(event.currentTarget).catch((error) =>
+        showToast(error.message),
+      );
+    });
+  overlay.querySelector("[data-push-error-only]").addEventListener("change", (event) => {
+    // 这是全局开关，改完立即保存，所有弹窗里看到的都是同一个值
+    config.push = config.push || {};
+    config.push.error_only = event.target.checked;
+    autoSaveConfig()
+      .then(() => showToast(event.target.checked ? "已改为仅失败时推送" : "已改为每次都推送"))
+      .catch((error) => showToast(error.message));
+  });
+  document.addEventListener("keydown", pushChannelModalKeydown);
+  renderPushChannelModal();
+  const firstField = overlay.querySelector(
+    "[data-push-modal-body] input:not([type='hidden']):not([disabled])",
+  );
+  firstField?.focus({ preventScroll: true });
+}
+
+function pushChannelModalKeydown(event) {
+  if (event.key === "Escape") closePushChannelModal();
+}
+
+function closePushChannelModal() {
+  if (!pushModalEl) return;
+  document.removeEventListener("keydown", pushChannelModalKeydown);
+  pushModalEl.remove();
+  pushModalEl = null;
+  pushModalProvider = null;
+  pushModalDraft = null;
+}
+
+// 只有点遮罩本身才关：在输入框里按下、拖到遮罩上松手也会触发 click，那样会丢掉已填的内容
+function closeOnBackdropClick(overlay, close) {
+  let pressedOnBackdrop = false;
+  overlay.addEventListener("mousedown", (event) => {
+    pressedOnBackdrop = event.target === overlay;
+  });
+  overlay.addEventListener("click", (event) => {
+    if (pressedOnBackdrop && event.target === overlay) close();
+  });
+}
+
+// 把弹窗当前填的内容收进草稿。轮询绑定进度、重新拉配置都会重画弹窗，
+// 重画前先收一次，没保存的输入和「启用此通道」才不会被配置里的旧值冲掉
+function captureModalDraft() {
+  if (!pushModalProvider || !pushModalEl) return pushModalDraft;
+  const card = pushModalEl.querySelector("[data-push-provider]");
+  if (!card || !card.querySelector("[data-push-field]")) return pushModalDraft;
+  pushModalDraft = cleanPushChannel(collectPushChannel(card));
+  return pushModalDraft;
+}
+
+function renderPushChannelModal() {
+  if (!pushModalProvider || !pushModalEl) return;
+  const provider = pushModalProvider;
+  const body = pushModalEl.querySelector("[data-push-modal-body]");
+  if (!body) return;
+  captureModalDraft();
+  const saved = findPushChannel(provider);
+  const channel = pushModalDraft || saved;
+  const toggle = pushModalEl.querySelector("[data-push-toggle]");
+  if (toggle) toggle.checked = Boolean(channel?.enable);
+  const errorOnly = pushModalEl.querySelector("[data-push-error-only]");
+  if (errorOnly) errorOnly.checked = Boolean(config.push?.error_only);
+  const state = pushModalEl.querySelector("[data-push-modal-state]");
+  if (state) state.textContent = pushChannelStateText(saved);
+  body.innerHTML = `
+    ${provider === "qqbot" ? qqBotBindPanel() : ""}
+    ${pushChannelFields(provider, channel || emptyPushChannel(provider))}
+  `;
+  bindQqBindEvents();
+  lockQqBotFieldsWhileBinding();
+}
+
+// 弹窗里填的参数只在这里写回内存配置，取消/关闭不会落盘
+function syncPushChannelFromModal() {
+  if (!pushModalProvider || !pushModalEl) return null;
+  const card = pushModalEl.querySelector("[data-push-provider]");
+  if (!card) return null;
+  const provider = pushModalProvider;
+  const channel = cleanPushChannel(collectPushChannel(card));
+  const channels = (config.push?.channels || []).filter(
+    (item) => item.provider !== provider,
+  );
+  if (shouldSavePushChannel(channel)) channels.push(channel);
+  config.push = config.push || {};
+  config.push.channels = channels;
+  config.push.enable = channels.some((item) => item.enable);
+  return channel;
+}
+
+// 用弹窗里当前填写的参数测这一条通道，不需要先保存，也不受启用开关影响
+async function testPushChannel(button) {
+  if (!pushModalProvider || !pushModalEl) return;
+  const label = pushChannelLabel(pushModalProvider);
+  const card = pushModalEl.querySelector("[data-push-provider]");
+  if (!card) return;
+  const channel = cleanPushChannel(collectPushChannel(card));
+  if (!hasPushChannelConfig(channel)) {
+    showToast(`请先填写${label}的参数再测试`);
+    return;
+  }
+  if (button) button.disabled = true;
+  showToast(`正在发送${label}测试消息…`);
+  try {
+    const response = await api("/api/push/test", {
+      method: "POST",
+      body: JSON.stringify({ channel }),
+    });
+    // 旧版服务端没有 single 字段：它会忽略 channel，把已启用的通道全测一遍
+    if (response.single !== true) {
+      showToast("服务端还在运行旧代码，本次测试可能触发了多个通道，请重启米游签服务");
+      return;
+    }
+    showToast(response.result || "推送测试已完成");
+  } catch (error) {
+    // 旧版服务端会忽略 channel 参数，只在有启用通道时才测试
+    if (String(error.message || "").includes("请先启用至少一个推送通道")) {
+      throw new Error("服务端还在运行旧代码，请重启米游签服务后再测试");
+    }
+    throw error;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function savePushChannel() {
+  if (!pushModalProvider || !pushModalEl) return;
+  const label = pushChannelLabel(pushModalProvider);
+  const before = JSON.parse(JSON.stringify(config.push?.channels || []));
+  const channel = syncPushChannelFromModal();
+  if (!channel) return;
+  if (channel.enable && !hasPushChannelConfig(channel)) {
+    // 没填参数就打开开关没有意义，回滚并提示
+    config.push.channels = before;
+    config.push.enable = before.some((item) => item.enable);
+    showToast(`请先填写${label}的参数再启用`);
+    return;
+  }
+  try {
+    await autoSaveConfig();
+  } catch (error) {
+    config.push.channels = before;
+    config.push.enable = before.some((item) => item.enable);
+    showToast(error.message);
+    return;
+  }
+  closePushChannelModal();
+  renderPushChannels();
+  showToast(channel.enable ? `${label} 已保存并启用` : `${label} 已保存`);
+}
+
+// ---------------------------------------------------------------------------
+// 任务配置弹窗：游戏社区签到 / 云游戏签到 / 米游币任务
+// ---------------------------------------------------------------------------
+function openTaskModal(kind) {
+  if (!kind) return;
+  if (taskModalEl) closeTaskModal();
+  if (pushModalEl) closePushChannelModal();
+  taskModalKind = kind;
+  const label = taskModuleLabel(kind);
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-card choice-dialog task-modal-dialog" data-task-kind="${escapeAttr(kind)}" role="dialog" aria-modal="true" aria-labelledby="taskModalTitle">
+      <div class="modal-head">
+        <div>
+          <strong id="taskModalTitle">${escapeHtml(label)}</strong>
+          <p data-task-modal-state>${taskModuleStateText(kind)}</p>
+        </div>
+        <button class="ghost icon-only" type="button" data-task-modal-close title="关闭">
+          <svg><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div class="choice-modal-body" data-task-modal-body></div>
+      <div class="modal-actions">
+        <button class="ghost" type="button" data-task-modal-close>取消</button>
+        <button class="primary" type="button" data-task-modal-save>
+          <svg><use href="#i-save"></use></svg>
+          <span>保存</span>
+        </button>
+      </div>
+    </div>
+  `;
+  const toast = document.querySelector(".toast");
+  document.body.insertBefore(overlay, toast || null);
+  taskModalEl = overlay;
+  closeOnBackdropClick(overlay, closeTaskModal);
+  overlay.querySelectorAll("[data-task-modal-close]").forEach((button) => {
+    button.addEventListener("click", () => closeTaskModal());
+  });
+  overlay.querySelector("[data-task-modal-save]").addEventListener("click", () => {
+    saveTaskModal().catch((error) => showToast(error.message));
+  });
+  // 开关一动，下面的选项立刻跟着置灰 / 显示
+  overlay.addEventListener("change", () => updateTaskDependencyState());
+  document.addEventListener("keydown", taskModalKeydown);
+  renderTaskModalBody();
+}
+
+function taskModalKeydown(event) {
+  if (event.key === "Escape") closeTaskModal();
+}
+
+function closeTaskModal() {
+  if (!taskModalEl) return;
+  document.removeEventListener("keydown", taskModalKeydown);
+  taskModalEl.remove();
+  taskModalEl = null;
+  taskModalKind = null;
+}
+
+function renderTaskModalBody() {
+  if (!taskModalKind || !taskModalEl) return;
+  const kind = taskModalKind;
+  const body = taskModalEl.querySelector("[data-task-modal-body]");
+  if (!body) return;
+  const state = taskModalEl.querySelector("[data-task-modal-state]");
+  if (state) state.textContent = taskModuleStateText(kind);
+
+  if (kind === "game") {
+    body.innerHTML = `
+      <label class="check-row">
+        <input id="gameCheckin" type="checkbox" ${taskModuleEnabled("game") ? "checked" : ""} />
+        <span>启用游戏社区签到</span>
+      </label>
+      <div class="task-group" id="gameTaskGroup">
+        <div class="choice-toggles cols-3" id="gameChips"></div>
+      </div>
+      <p class="task-note">国服和国际服账号共用这份游戏列表；国际服没有的游戏（如崩坏学园2）会自动跳过。</p>
+    `;
+    renderGames();
+    return;
+  }
+  if (kind === "cloud") {
+    body.innerHTML = `
+      <label class="check-row">
+        <input id="cloudGameCheckin" type="checkbox" ${taskModuleEnabled("cloud") ? "checked" : ""} />
+        <span>启用云游戏签到</span>
+      </label>
+      <div class="task-group" id="cloudGameTaskGroup">
+        <div class="choice-toggles cols-3" id="cloudGameChips"></div>
+      </div>
+      <p class="task-note">仅对国服账号生效，国际服账号会自动跳过。</p>
+    `;
+    renderCloudGames();
+    return;
+  }
+  body.innerHTML = `
+    <label class="check-row">
+      <input id="bbsTasks" type="checkbox" ${taskModuleEnabled("bbs") ? "checked" : ""} />
+      <span>启用米游币任务</span>
+    </label>
+    <div class="task-group" id="bbsTaskGroup">
+      <div class="choice-toggles cols-4">
+        <label class="choice-toggle">
+          <input id="bbsCheckin" type="checkbox" ${config.bbs?.checkin !== false ? "checked" : ""} />
+          <span>社区签到</span>
+        </label>
+        <label class="choice-toggle">
+          <input id="bbsRead" type="checkbox" ${config.bbs?.read ? "checked" : ""} />
+          <span>看帖</span>
+        </label>
+        <label class="choice-toggle">
+          <input id="bbsLike" type="checkbox" ${config.bbs?.like ? "checked" : ""} />
+          <span>点赞</span>
+        </label>
+        <label class="choice-toggle">
+          <input id="bbsShare" type="checkbox" ${config.bbs?.share ? "checked" : ""} />
+          <span>分享</span>
+        </label>
+      </div>
+      <div class="choice-toggles cols-3" id="bbsForumChips"></div>
+    </div>
+    <p class="task-note">仅对国服账号生效，国际服账号会自动跳过。</p>
+  `;
+  renderBbsForums();
+}
+
+function checkedInputValues(selector, read) {
+  return Array.from(document.querySelectorAll(`${selector}:checked`)).map(read);
+}
+
+async function saveTaskModal() {
+  if (!taskModalKind || !taskModalEl) return;
+  const kind = taskModalKind;
+  const label = taskModuleLabel(kind);
+  const before = JSON.parse(
+    JSON.stringify({
+      features: config.features || {},
+      games: config.games || {},
+      cloud_games: config.cloud_games || {},
+      bbs: config.bbs || {},
+    }),
+  );
+  config.features = { ...(config.features || {}) };
+  config.games = { ...(config.games || {}) };
+  config.cloud_games = { ...(config.cloud_games || {}) };
+  config.bbs = { ...(config.bbs || {}) };
+  if (kind === "game") {
+    config.features.game_checkin = Boolean($("gameCheckin")?.checked);
+    config.games.enabled = checkedInputValues(
+      "[data-game]",
+      (input) => input.dataset.game,
+    );
+  } else if (kind === "cloud") {
+    config.features.cloud_game_checkin = Boolean($("cloudGameCheckin")?.checked);
+    config.cloud_games.enabled = checkedInputValues(
+      "[data-cloud-game]",
+      (input) => input.dataset.cloudGame,
+    );
+  } else {
+    config.features.bbs_tasks = Boolean($("bbsTasks")?.checked);
+    config.bbs.checkin = Boolean($("bbsCheckin")?.checked);
+    config.bbs.read = Boolean($("bbsRead")?.checked);
+    config.bbs.like = Boolean($("bbsLike")?.checked);
+    config.bbs.share = Boolean($("bbsShare")?.checked);
+    config.bbs.forums = checkedInputValues(
+      "[data-bbs-forum]",
+      (input) => Number(input.dataset.bbsForum),
+    );
+  }
+  try {
+    await autoSaveConfig();
+  } catch (error) {
+    config.features = before.features;
+    config.games = before.games;
+    config.cloud_games = before.cloud_games;
+    config.bbs = before.bbs;
+    showToast(error.message);
+    return;
+  }
+  closeTaskModal();
+  renderTaskButtons();
+  showToast(`${label} 已保存`);
 }
 
 function pushChannelFields(provider, channel) {
   const common = {
     token: channel.token || "",
+    sendkey: channel.sendkey || "",
+    uid: channel.uid || "",
     webhook: channel.webhook || "",
+    plain_text: channel.plain_text ?? false,
     topic: channel.topic || "",
     chat_id: channel.chat_id || "",
     api_url: channel.api_url || "",
@@ -319,6 +868,13 @@ function pushChannelFields(provider, channel) {
     access_token: channel.access_token || "",
     send_id: channel.send_id || "",
     msg_type: channel.msg_type || "",
+    protocol: channel.protocol || pushChannelDefaults.qq.protocol,
+    app_id: channel.app_id || "",
+    client_secret: channel.client_secret || "",
+    user_openid: channel.user_openid || "",
+    group_openid: channel.group_openid || "",
+    message_format: channel.message_format || pushChannelDefaults.qqbot.message_format,
+    api_base: channel.api_base || "",
     smtp_host: channel.smtp_host || "",
     smtp_port: channel.smtp_port || 465,
     smtp_user: channel.smtp_user || "",
@@ -326,11 +882,15 @@ function pushChannelFields(provider, channel) {
     mail_from: channel.mail_from || "",
     mail_to: channel.mail_to || "",
     smtp_ssl: channel.smtp_ssl ?? true,
+    server: channel.server || "",
+    // 0 是合法的最低优先级，不能用 || 回退到默认值
+    priority: String(channel.priority ?? "").trim() || pushChannelDefaults.gotify.priority,
+    nickname: channel.nickname || "",
   };
-  const field = (name, label, type = "text") => `
+  const field = (name, label, type = "text", attrs = "") => `
     <label>
       <span>${label}</span>
-      <input data-push-field="${name}" type="${type}" value="${escapeAttr(common[name] || "")}" autocomplete="off" />
+      <input data-push-field="${name}" type="${type}" value="${escapeAttr(common[name] || "")}" ${attrs} autocomplete="off" />
     </label>
   `;
   const selectBox = (name, label, options) => `
@@ -353,17 +913,48 @@ function pushChannelFields(provider, channel) {
       <input data-push-field="${name}" type="checkbox" ${common[name] ? "checked" : ""} />
       <span>${label}</span>
     </label>
+  `;  // OpenID 可以手填，也可以用下面的绑定按钮自动获取；手填时提示去哪儿找
+  const openidField = (name, placeholder) => `
+    <input data-push-field="${name}" type="text" value="${escapeAttr(common[name] || "")}" placeholder="${escapeAttr(placeholder)}" autocomplete="off" />
+  `;
+  // 和 field 不同，这里把 label、输入框、操作按钮竖着排，按钮才放得下
+  const below = (label, ...content) => `
+    <div class="push-field-stack">
+      <span class="push-field-label">${escapeHtml(label)}</span>
+      ${content.join("")}
+    </div>
   `;
   const fields = {
     pushplus: [
       field("token", "Token", "password"),
       field("topic", "群组编码")
     ],
+    serverchan: [
+      field("sendkey", "SendKey", "password"),
+      field("uid", "UID（可留空，自动从 SendKey 解析）"),
+    ],
     qq: [
       field("push_url", "HTTP API", "text"),
       field("access_token", "Access Token", "text"),
       field("send_id", "Group ID / User ID", "text"),
-      selectBox("msg_type", "推送方式", { group: "QQ群", private: "私信" })
+      selectBox("msg_type", "推送目标", { group: "QQ群", private: "私信" }),
+      selectBox("protocol", "框架协议（请根据后端机器人框架选择）", { nap: "Napcat", sl: "SnowLuma" }),
+    ],
+    qqbot: [
+      field("app_id", "AppID"),
+      field("client_secret", "AppSecret", "password"),
+      selectBox("message_format", "消息格式", { text: "纯文本", markdown: "Markdown" }),
+      field("api_base", "接口地址（可留空）"),
+      below(
+          "私聊 OpenID",
+          openidField("user_openid", "可手填；或点按钮后用 QQ 私聊机器人发送验证码自动获取"),
+          qqBindButton("user", "绑定私聊"),
+      ),
+      below(
+          "群 OpenID",
+          openidField("group_openid", "可手填；或点按钮后把机器人拉进群、在群里 @机器人"),
+          qqBindButton("group", "绑定群聊"),
+      ),
     ],
     telegram: [
       field("token", "Bot Token", "password"),
@@ -374,8 +965,11 @@ function pushChannelFields(provider, channel) {
       field("webhook", "Webhook", "password"),
       field("secret", "加签 Secret", "password"),
     ],
-    feishubot: [field("webhook", "Webhook", "password")],
-    wecombot: [field("webhook", "Webhook", "password")],
+    feishubot: [field("webhook", "Webhook", "password"),field("secret", "Secret", "password")],
+    wecombot: [
+      field("webhook", "Webhook", "password"),
+      checkbox("plain_text", "纯文本消息（兼容微信）"),
+    ],
     email: [
       field("smtp_host", "SMTP 服务器"),
       field("smtp_port", "SMTP 端口", "number"),
@@ -385,9 +979,154 @@ function pushChannelFields(provider, channel) {
       field("mail_to", "收件人"),
       checkbox("smtp_ssl", "使用 SSL"),
     ],
+    gotify: [
+      field("server", "服务器地址"),
+      field("token", "App Token", "password"),
+      field("priority", "优先级（0-10，默认 5）", "number", 'min="0" max="10" step="1"'),
+    ],
+    meow: [
+      field("nickname", "昵称（MeoW App 里的推送昵称）"),
+    ],
   };
 
-  return `<div class="push-channel-fields form-grid two compact">${(fields[provider] || []).join("")}</div>`;
+
+  const fieldsHtml = (fields[provider] || []).join("");
+  return `<div class="push-channel-fields form-grid two compact">${fieldsHtml}</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// QQ 开放平台机器人：user_openid / group_openid 只能通过机器人收到消息时获取，
+// 所以这里让用户先拿到验证码，再去私聊机器人或在群里 @机器人 发出来。
+// ---------------------------------------------------------------------------
+function qqBindButton(target, label) {
+  const busy = Boolean(qqBindState?.running);
+  return `
+    <div class="push-field-row">
+      <button class="ghost" type="button" data-qqbind="${target}" ${busy ? "disabled" : ""}>
+        <svg><use href="#i-play"></use></svg>
+        <span>${escapeHtml(label)}</span>
+      </button>
+    </div>
+  `;
+}
+
+function qqBotBindPanel() {
+  const state = qqBindState;
+  if (!state || state.status === "idle") return "";
+  const targetLabel = qqBindTarget === "group" ? "群聊" : "私聊";
+  const classes = ["qq-bind-panel"];
+  if (state.status === "error") classes.push("is-error");
+  if (state.status === "success") classes.push("is-success");
+
+  let body;
+  if (state.status === "success") {
+    body = `<span>${escapeHtml(state.message || "绑定成功")}</span>`;
+    if (state.openid) {
+      body += `<span>OpenID：<code>${escapeHtml(state.openid)}</code></span>`;
+    }
+  } else if (state.running) {
+    const hint =
+        qqBindTarget === "group"
+            ? "把机器人拉进群，或在群里 @机器人 发送："
+            : "用 QQ 私聊机器人，发送：";
+    body = `<span>${escapeHtml(state.message || `正在等待${targetLabel}消息`)}<br />${hint}<code class="qq-bind-code">${escapeHtml(state.verify_code || "······")}</code></span>
+      <div class="qq-bind-actions">
+        <button class="ghost" type="button" data-qqbind-cancel="1">取消绑定</button>
+      </div>`;
+  } else {
+    body = `<span>${escapeHtml(state.message || "绑定未完成")}</span>`;
+  }
+  return `<div class="${classes.join(" ")}">${body}</div>`;
+}
+
+async function startQqBind(target) {
+  if (qqBindState?.running) {
+    showToast("已有绑定正在进行，请稍候");
+    return;
+  }
+  // 弹窗里刚填的 AppID/AppSecret 还没保存，只收进弹窗草稿用来校验，
+  // 不写进 config，这样绑定途中点「取消」不会被之后的自动保存带上磁盘
+  captureModalDraft();
+  collectConfig();
+  const channel = cleanPushChannel(
+      pushModalDraft || findPushChannel("qqbot") || emptyPushChannel("qqbot"),
+  );
+  if (!channel.app_id || !channel.client_secret) {
+    throw new Error("请先填写 AppID 和 AppSecret 再绑定");
+  }
+  qqBindTarget = target;
+  qqBindState = { running: true, status: "starting", message: "正在连接 QQ 网关", verify_code: "" };
+  renderPushChannels();
+  try {
+    const state = await api("/api/qqbot/bind", {
+      method: "POST",
+      body: JSON.stringify({
+        target,
+        app_id: channel.app_id,
+        client_secret: channel.client_secret,
+        api_base: channel.api_base || "",
+      }),
+    });
+    qqBindState = state;
+    renderPushChannels();
+    scheduleQqBindPoll();
+  } catch (error) {
+    qqBindState = { running: false, status: "error", message: error.message };
+    qqBindTarget = "";
+    renderPushChannels();
+    showToast(error.message);
+  }
+}
+
+async function cancelQqBind() {
+  await api("/api/qqbot/bind/cancel", { method: "POST", body: "{}" });
+  showToast("正在取消绑定");
+}
+
+function scheduleQqBindPoll() {
+  clearTimeout(qqBindTimer);
+  qqBindTimer = setTimeout(pollQqBind, 1200);
+}
+
+async function pollQqBind() {
+  try {
+    const state = await api("/api/qqbot/bind/status");
+    qqBindState = state;
+    if (state.running) {
+      renderPushChannels();
+      scheduleQqBindPoll();
+      return;
+    }
+    finishQqBind(state);
+  } catch (error) {
+    qqBindState = { running: false, status: "error", message: error.message };
+    finishQqBind(qqBindState);
+  }
+}
+
+function finishQqBind(state) {
+  clearTimeout(qqBindTimer);
+  qqBindTimer = null;
+  const target = state.target || qqBindTarget;
+  qqBindTarget = "";
+  if (state.status === "success") {
+    // 服务端在绑定成功时已经把 OpenID 写进 config.yaml 了，这里重新拉一次配置，
+    // 让页面显示的 AppID/AppSecret/OpenID 和磁盘上的保持一致
+    loadConfig()
+        .then(() => {
+          // 服务端已把 AppID/AppSecret/OpenID 写盘，弹窗改回显示磁盘上的值
+          if (pushModalProvider === "qqbot") pushModalDraft = null;
+          renderPushChannels();
+          showToast(`已绑定并保存${target === "group" ? "群聊" : "私聊"} OpenID`);
+        })
+        .catch((error) => {
+          renderPushChannels();
+          showToast(`已绑定，但刷新配置失败：${error.message}`);
+        });
+    return;
+  }
+  renderPushChannels();
+  showToast(state.message || "绑定未完成");
 }
 
 function pushChannelHiddenFields(channel) {
@@ -405,22 +1144,6 @@ function emptyPushChannel(provider) {
   return cleanPushChannel({ provider, enable: true });
 }
 
-function upsertPushChannel(channel) {
-  config.push = config.push || {};
-  config.push.channels = config.push.channels || [];
-  const index = config.push.channels.findIndex(
-    (item) => item.provider === channel.provider,
-  );
-  if (index === -1) {
-    config.push.channels.push(channel);
-  } else {
-    config.push.channels[index] = {
-      ...config.push.channels[index],
-      ...channel,
-    };
-  }
-}
-
 function findPushChannel(provider) {
   return (
     (config.push?.channels || []).find((item) => item.provider === provider) ||
@@ -430,34 +1153,27 @@ function findPushChannel(provider) {
 
 function hasPushChannelConfig(channel) {
   if (!channel) return false;
-  const configKeys = [
-    "token",
-    "webhook",
-    "topic",
-    "chat_id",
-    "api_url",
-    "secret",
-    "push_url",
-    "access_token",
-    "send_id",
-    "msg_type",
-    "smtp_host",
-    "smtp_user",
-    "smtp_password",
-    "mail_from",
-    "mail_to",
-  ];
-  return configKeys.some((key) => String(channel[key] || "").trim());
+  // 直接按该通道支持的字段判断，避免漏掉 sendkey 这类只在少数通道出现的键
+  return pushChannelFieldNames(channel.provider).some((key) => {
+    // 推送方式是下拉框，没填别的参数时也总有值，不能算「已配置」
+    if (key === "msg_type") return false;
+    if (key === "smtp_port") return Number(channel[key] || 465) !== 465;
+    if (key === "smtp_ssl") return channel[key] === false;
+    if (key === "plain_text") return Boolean(channel[key]);
+    return pushFieldConfigured(channel, key);
+  });
 }
 
 function pushChannelFieldNames(provider) {
   const fields = {
     pushplus: ["token", "topic"],
-    qq: ["push_url", "access_token", "send_id", "msg_type"],
+    serverchan: ["sendkey", "uid"],
+    qq: ["push_url", "access_token", "send_id", "msg_type", "protocol"],
+    qqbot: ["app_id", "client_secret", "user_openid", "group_openid", "message_format", "api_base"],
     telegram: ["token", "chat_id", "api_url"],
     dingrobot: ["webhook", "secret"],
-    feishubot: ["webhook"],
-    wecombot: ["webhook"],
+    feishubot: ["webhook", "secret"],
+    wecombot: ["webhook", "plain_text"],
     email: [
       "smtp_host",
       "smtp_port",
@@ -467,6 +1183,8 @@ function pushChannelFieldNames(provider) {
       "mail_to",
       "smtp_ssl",
     ],
+    gotify: ["server", "token", "priority"],
+    meow: ["nickname"],
   };
   return fields[provider] || [];
 }
@@ -482,8 +1200,13 @@ function cleanPushChannel(channel) {
       cleaned[key] = Number(channel[key] || 465);
     } else if (key === "smtp_ssl") {
       cleaned[key] = channel[key] === undefined ? true : Boolean(channel[key]);
+    } else if (key === "plain_text") {
+      cleaned[key] = Boolean(channel[key]);
+    } else if (key === "message_format") {
+      cleaned[key] = channel[key] === "markdown" ? "markdown" : "text";
     } else {
-      cleaned[key] = String(channel[key] || "").trim();
+      // 用 ?? 而不是 ||：数字 0（如 Gotify 优先级）不能被当成空值丢掉；留空的字段补上默认值
+      cleaned[key] = String(channel[key] ?? "").trim() || String(pushChannelDefaults[provider]?.[key] ?? "");
     }
   });
   return cleaned;
@@ -492,9 +1215,9 @@ function cleanPushChannel(channel) {
 function shouldSavePushChannel(channel) {
   if (channel.enable) return true;
   return pushChannelFieldNames(channel.provider).some((key) => {
-    if (key === "smtp_ssl") return false;
+    if (key === "smtp_ssl" || key === "msg_type") return false;
     if (key === "smtp_port") return Number(channel[key] || 465) !== 465;
-    return String(channel[key] || "").trim();
+    return pushFieldConfigured(channel, key);
   });
 }
 
@@ -535,6 +1258,7 @@ function renderCaptchaChannels() {
             </div>
           </div>
           ${editing ? captchaChannelFields(provider, channel || emptyCaptchaChannel(provider)) : captchaChannelHiddenFields(channel)}
+          ${provider === "custom" && enabled ? customCaptchaTips() : ""}
         </div>
       `;
     })
@@ -545,6 +1269,12 @@ function renderCaptchaChannels() {
 function bindCaptchaChannelEvents() {
   document.querySelectorAll("[data-captcha-toggle]").forEach((input) => {
     input.addEventListener("change", () => {
+      if (input.checked) {
+        // 同一时间只会使用一个打码渠道，选中当前渠道时取消其他渠道
+        document.querySelectorAll("[data-captcha-toggle]").forEach((other) => {
+          if (other !== input) other.checked = false;
+        });
+      }
       collectConfig();
       const provider = input.dataset.captchaToggle;
       const existingChannel = findCaptchaChannel(provider);
@@ -595,9 +1325,122 @@ function bindCaptchaChannelEvents() {
       }
     });
   });
+
+  document.querySelectorAll("[data-captcha-doc-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+      showCustomCaptchaDoc().catch((error) => showToast(error.message));
+    });
+  });
+  document.querySelectorAll("[data-captcha-doc-copy]").forEach((button) => {
+    button.addEventListener("click", () => {
+      copyCustomCaptchaDoc().catch((error) => showToast(error.message));
+    });
+  });
+}
+
+function customCaptchaTips() {
+  return `
+    <div class="captcha-tips">
+      <span>自定义接口需遵循固定的请求与响应规范：GET 请求接口地址并附带 gt / challenge 参数，可选请求头 X-API-Key，统一 code / data 响应格式。</span>
+      <div class="captcha-tips-actions">
+        <button class="ghost" type="button" data-captcha-doc-view>查看规范</button>
+        <button class="ghost" type="button" data-captcha-doc-copy>复制规范</button>
+      </div>
+    </div>
+  `;
+}
+
+async function loadCustomCaptchaDoc() {
+  if (customCaptchaDocText) return customCaptchaDocText;
+  const response = await fetch(customCaptchaDocUrl, { cache: "no-cache" });
+  if (!response.ok) throw new Error("规范文档加载失败");
+  customCaptchaDocText = await response.text();
+  return customCaptchaDocText;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  // 通过局域网 http 访问时 Clipboard API 不可用，回退到 execCommand
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
+  document.body.appendChild(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) throw new Error("复制失败，请在规范弹窗中手动选中复制");
+}
+
+async function copyCustomCaptchaDoc() {
+  await copyText(await loadCustomCaptchaDoc());
+  showToast("规范文档已复制");
+}
+
+async function showCustomCaptchaDoc() {
+  const text = await loadCustomCaptchaDoc();
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-card captcha-doc-dialog" role="dialog" aria-modal="true" aria-labelledby="captchaDocTitle">
+      <div class="modal-head">
+        <div>
+          <strong id="captchaDocTitle">自定义打码接口规范</strong>
+          <p>对接的打码服务需按此规范提供请求与响应</p>
+        </div>
+        <button class="ghost icon-only" type="button" data-captcha-doc-close title="关闭">
+          <svg><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <pre class="captcha-doc-text"></pre>
+      <div class="modal-actions">
+        <button class="ghost" type="button" data-captcha-doc-dialog-copy>复制全文</button>
+        <button class="primary" type="button" data-captcha-doc-close>关闭</button>
+      </div>
+    </div>
+  `;
+  overlay.querySelector(".captcha-doc-text").textContent = text;
+  document.body.insertBefore(overlay, document.querySelector(".toast"));
+  const onKeydown = (event) => {
+    if (event.key === "Escape") close();
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKeydown);
+    overlay.remove();
+  };
+  document.addEventListener("keydown", onKeydown);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) close();
+  });
+  overlay
+      .querySelectorAll("[data-captcha-doc-close]")
+      .forEach((button) => button.addEventListener("click", close));
+  overlay
+      .querySelector("[data-captcha-doc-dialog-copy]")
+      .addEventListener("click", () => {
+        copyCustomCaptchaDoc().catch((error) => showToast(error.message));
+      });
 }
 
 function captchaChannelFields(provider, channel) {
+  if (provider === "custom") {
+    return `
+      <div class="push-channel-fields form-grid compact">
+        <label>
+          <span>接口地址</span>
+          <input data-captcha-field="url" type="text" placeholder="https://gt.example.com/nine" value="${escapeAttr(channel.url || "")}" autocomplete="off" />
+        </label>
+        <label>
+          <span>API Key（选填）</span>
+          <input data-captcha-field="api_key" type="password" value="${escapeAttr(channel.api_key || "")}" autocomplete="off" />
+        </label>
+        <input data-captcha-field="timeout" type="hidden" value="${escapeAttr(channel.timeout || 120)}" />
+      </div>
+    `;
+  }
   if (provider !== "damagou") return "";
   return `
     <div class="push-channel-fields form-grid compact">
@@ -623,6 +1466,15 @@ function captchaChannelHiddenFields(channel) {
 }
 
 function emptyCaptchaChannel(provider) {
+  if (provider === "custom") {
+    return {
+      provider,
+      enable: true,
+      url: "",
+      api_key: "",
+      timeout: 120,
+    };
+  }
   return {
     provider,
     enable: true,
@@ -657,77 +1509,70 @@ function findCaptchaChannel(provider) {
 }
 
 function hasCaptchaChannelConfig(channel) {
-  return Boolean(channel && String(channel.userkey || "").trim());
+  if (!channel) return false;
+  if (channel.provider === "custom") {
+    return Boolean(String(channel.url || "").trim());
+  }
+  return Boolean(String(channel.userkey || "").trim());
+}
+
+// 账号列表有高度上限，展开或编辑的卡片可能被截断，这里把它滚到完整可见
+function revealAccount(index) {
+  const row = document.querySelector(`.account-row[data-index="${index}"]`);
+  const list = row?.closest(".acc-list");
+  if (!list) return;
+  const rowRect = row.getBoundingClientRect();
+  const listRect = list.getBoundingClientRect();
+  const inset = 3; // 与 .acc-list 的内边距一致，别让卡片阴影贴边被裁
+  const above = rowRect.top - listRect.top - inset;
+  const below = rowRect.bottom - listRect.bottom + inset;
+  // 卡片比列表还高时，以顶边为准
+  if (above < 0 || rowRect.height + inset * 2 > listRect.height) list.scrollTop += above;
+  else if (below > 0) list.scrollTop += below;
 }
 
 function renderAccounts() {
   const accounts = config.accounts || [];
+  const cards = accounts
+    .map((account, index) => accountCard(account, index))
+    .join("");
+  // 账号多了只在列表里滚动，「添加账号」放在列表外面，始终固定在底部
+  const scrollable = accounts.length > ACCOUNTS_VISIBLE ? " is-scrollable" : "";
+  // 重绘会重置列表的滚动位置，先记下来，操作某个账号后不要跳回顶部
+  const previousScroll = document.querySelector("#accounts .acc-list")?.scrollTop || 0;
   $("accounts").innerHTML = accounts.length
-    ? accounts
-        .map(
-          (account, index) => `
-        <div class="account-row" data-index="${index}" data-draft="${account._draft ? "1" : "0"}">
-          <div class="account-main">
-            <div class="account-title">
-              <strong>
-                <span class="status-dot ${account.stuid ? "ok" : ""}"></span>
-                ${
-                  editingAccountIndex === index
-                    ? `<input class="inline-name-input" data-field="name" type="text" maxlength="10" placeholder="最多 10 字" value="${escapeAttr(account.name || "")}" />`
-                    : `<span class="account-name-text">${escapeHtml(accountLabel(account))}</span><input data-field="name" type="hidden" value="${escapeAttr(account.name || "")}" />`
-                }
-              </strong>
-              <small>${account.stuid ? `UID ${escapeHtml(account.stuid)}` : "未登录"}</small>
-            </div>
-            <div class="account-actions">
-              ${
-                editingAccountIndex === index
-                  ? `
-                    <button class="primary" type="button" data-save-account="${index}" title="保存账号名">
-                      <svg><use href="#i-save"></use></svg>
-                      <span>保存</span>
-                    </button>
-                    <button class="ghost icon-only" type="button" data-cancel-account="${index}" title="取消编辑">
-                      <svg><use href="#i-x"></use></svg>
-                    </button>
-                  `
-                  : `
-                    <button class="ghost icon-only" type="button" data-edit-account="${index}" title="编辑账号名">
-                      <svg><use href="#i-edit"></use></svg>
-                    </button>
-                  `
-              }
-              <button class="ghost" type="button" data-login="${index}" title="登录方式">
-                <svg><use href="#i-phone"></use></svg>
-                <span>${account.stuid ? "刷新" : "登录"}</span>
-              </button>
-              <button class="ghost icon-only ${hasAccountCloudToken(account) || expandedCloudAccounts.has(index) ? "is-active" : ""}" type="button" data-toggle-cloud="${index}" title="云游戏签到凭证">
-                <svg><use href="#i-cloud"></use></svg>
-              </button>
-              <button class="ghost icon-only" type="button" data-remove="${index}" title="删除账号">
-                <svg><use href="#i-trash"></use></svg>
-              </button>
-            </div>
-          </div>
-          <input data-field="stuid" type="hidden" value="${escapeAttr(account.stuid || "")}" />
-          <input data-field="stoken" type="hidden" value="${escapeAttr(account.stoken || "")}" />
-          <input data-field="mid" type="hidden" value="${escapeAttr(account.mid || "")}" />
-          <textarea class="hidden-field" data-field="cookie">${escapeHtml(account.cookie || "")}</textarea>
-          ${accountCloudGameFields(account, index)}
-          <div class="account-login-slot" data-login-slot="${index}"></div>
-        </div>
-      `,
-        )
-        .join("")
-    : `<div class="empty-state">
-        <strong>暂无账号</strong>
-        <span>添加账号后，可在账号卡片内登录。</span>
+    ? `<div class="acc-list${scrollable}">${cards}</div>
+       <button class="acc-add-card" type="button" data-add-account>
+         <svg><use href="#i-plus"></use></svg>
+         <span>添加账号</span>
+       </button>`
+    : `<div class="acc-empty">
+        <svg><use href="#i-user"></use></svg>
+        <strong>还没有账号</strong>
+        <span>国服可扫码或验证码登录，国际服粘贴 HoYoLAB cookie</span>
+        <button class="primary" type="button" data-add-account>
+          <svg><use href="#i-plus"></use></svg>
+          <span>添加账号</span>
+        </button>
       </div>`;
+  const list = document.querySelector("#accounts .acc-list");
+  if (list && previousScroll) list.scrollTop = previousScroll;
+
+  document.querySelectorAll("[data-add-account]").forEach((button) => {
+    button.addEventListener("click", addAccount);
+  });
   document.querySelectorAll("[data-login]").forEach((button) => {
     button.addEventListener("click", () => {
       showLoginMethods(Number(button.dataset.login)).catch((error) =>
         showToast(error.message),
       );
+    });
+  });
+  document.querySelectorAll("[data-region-select]").forEach((select) => {
+    // 换服务器会改变这张卡片上的按钮和提示，先把已填的内容收回来再重画
+    select.addEventListener("change", () => {
+      collectConfig();
+      renderAccounts();
     });
   });
   document.querySelectorAll("[data-edit-account]").forEach((button) => {
@@ -739,6 +1584,7 @@ function renderAccounts() {
         `.account-row[data-index="${editingAccountIndex}"]`,
       );
       row?.querySelector('[data-field="name"]')?.focus();
+      revealAccount(editingAccountIndex);
     });
   });
   document.querySelectorAll("[data-toggle-cloud]").forEach((button) => {
@@ -751,6 +1597,7 @@ function renderAccounts() {
         expandedCloudAccounts.add(index);
       }
       renderAccounts();
+      revealAccount(index);
     });
   });
   document.querySelectorAll("[data-cancel-account]").forEach((button) => {
@@ -806,12 +1653,191 @@ function renderAccounts() {
       renderAccounts();
       if (!removed?._draft) {
         autoSaveConfig()
+          .then(refreshShopPlans)
           .then(() => showToast("账号已删除"))
           .catch((error) => showToast(error.message));
       }
     });
   });
   updateTaskDependencyState();
+  document.querySelectorAll(".acc-avatar.is-remote").forEach(bindAvatarFallback);
+  loadAccountAvatars();
+}
+
+// 米游社头像加载失败（被拦、链接失效）就退回默认头像，下次重绘也不再用这个地址
+function bindAvatarFallback(img) {
+  img.addEventListener(
+    "error",
+    () => {
+      delete accountAvatars[img.dataset.avatarUid];
+      img.classList.remove("is-remote");
+      img.src = DEFAULT_AVATAR;
+    },
+    { once: true },
+  );
+}
+
+// 头像只是装饰：取不到就一直用默认头像，不提示、不重试
+async function loadAccountAvatars() {
+  try {
+    const keys = (config?.accounts || [])
+      .filter((account) => account.stuid)
+      .map(avatarKey)
+      .filter((key) => /^(?:\d+|os:\d+)$/.test(key) && !(key in accountAvatars) && !avatarRequested.has(key));
+    if (!keys.length) return;
+    keys.forEach((key) => avatarRequested.add(key));
+    const data = await api(`/api/account/avatars?uids=${keys.join(",")}`);
+    Object.assign(accountAvatars, data.avatars || {});
+    applyAccountAvatars();
+  } catch {
+    // 保持默认头像
+  }
+}
+
+// 异步取回头像后就地换图，不重绘账号列表，免得打断正在进行的编辑或登录
+function applyAccountAvatars() {
+  (config.accounts || []).forEach((account, index) => {
+    const key = avatarKey(account);
+    const url = accountAvatars[key];
+    const img = document.querySelector(`.account-row[data-index="${index}"] .acc-avatar`);
+    if (!url || !img || img.classList.contains("is-remote")) return;
+    img.dataset.avatarUid = key;
+    img.classList.add("is-remote");
+    img.src = url;
+    bindAvatarFallback(img);
+  });
+}
+
+// 国服 / 国际服共用同一份账号列表，账号上的 region 只决定登录方式和哪些功能适用
+function isOverseas(account) {
+  return account?.region === "os";
+}
+
+// 两边的 UID 可能撞号，头像缓存按服务器分开存
+function avatarKey(account) {
+  const uid = String(account?.stuid || "");
+  return isOverseas(account) ? `os:${uid}` : uid;
+}
+
+// 登录成功后清掉这张卡片记住的头像，随后的重绘会重新取一次
+// （换了账号、上次没取到、或者之前根本没登录）
+function forgetAccountAvatar(account) {
+  const key = avatarKey(account);
+  if (!key) return;
+  delete accountAvatars[key];
+  avatarRequested.delete(key);
+}
+
+// 服务器只能在还没登录时选；登录之后凭证属于哪一边就固定了
+function accountRegionControl(account, index, editing, loggedIn) {
+  const overseas = isOverseas(account);
+  if (!editing || loggedIn) {
+    return `<input data-field="region" type="hidden" value="${overseas ? "os" : "cn"}" />`;
+  }
+  return `
+    <label class="acc-region">
+      <span>服务器</span>
+      <div class="select-wrapper">
+        <select data-field="region" data-region-select="${index}">
+          <option value="cn" ${overseas ? "" : "selected"}>国服（米游社）</option>
+          <option value="os" ${overseas ? "selected" : ""}>国际服（HoYoLAB）</option>
+        </select>
+        <svg class="select-arrow" width="12" height="8" aria-hidden="true"><use href="#arrow-down"/></svg>
+      </div>
+    </label>
+  `;
+}
+
+function accountCard(account, index) {
+  const editing = editingAccountIndex === index;
+  const loggedIn = Boolean(account.stuid);
+  const overseas = isOverseas(account);
+  // 头像走各自服务器的公开资料接口，国际服取 HoYoLAB 的头像
+  const avatarUrl = loggedIn ? accountAvatars[avatarKey(account)] || "" : "";
+  const cloudCount = overseas ? 0 : accountCloudCount(account);
+  const cloudOpen = !overseas && expandedCloudAccounts.has(index);
+  const regionControl = accountRegionControl(account, index, editing, loggedIn);
+  const nameField = editing
+    ? `<input class="acc-edit-input" data-field="name" type="text" maxlength="10" placeholder="最多 10 字" value="${escapeAttr(account.name || "")}" />`
+    : `<span class="acc-name-text">${escapeHtml(accountLabel(account))}</span>
+       <input data-field="name" type="hidden" value="${escapeAttr(account.name || "")}" />`;
+  const cloudChip = overseas
+    ? ""
+    : `<span class="acc-chip ${cloudCount ? "on" : ""}">
+         <svg><use href="#i-cloud"></use></svg>${cloudCount ? `云游戏 ${cloudCount}/2` : "云游戏未配置"}
+       </span>`;
+  const loginHint = overseas
+    ? "点「粘贴 Cookie」填入 HoYoLAB 的 cookie"
+    : "点「登录方式」扫码或验证码登录";
+  // 编辑态还没有登录按钮，只留名字长度提示；登录引导等保存后再出现
+  const meta = loggedIn
+    ? `<span class="acc-uid">UID ${escapeHtml(account.stuid)}</span>${cloudChip}`
+    : editing
+      ? ""
+      : `<span>还没有登录，${loginHint}</span>`;
+  const loginLabel = overseas
+    ? loggedIn ? "更新 Cookie" : "粘贴 Cookie"
+    : loggedIn ? "刷新登录" : "登录方式";
+  const cloudButton = overseas
+    ? ""
+    : `<button class="ghost ${cloudOpen || cloudCount ? "is-active" : ""}" type="button" data-toggle-cloud="${index}" title="云游戏签到凭证">
+         <svg><use href="#i-cloud"></use></svg>
+         <span>云游戏凭证</span>
+       </button>`;
+  const actions = editing
+    ? `<span class="spacer"></span>
+       <button class="ghost" type="button" data-cancel-account="${index}">
+         <svg><use href="#i-x"></use></svg>
+         <span>取消</span>
+       </button>
+       <button class="primary" type="button" data-save-account="${index}">
+         <svg><use href="#i-save"></use></svg>
+         <span>保存</span>
+       </button>`
+    : `<button class="${loggedIn ? "ghost" : "primary"}" type="button" data-login="${index}">
+         <svg><use href="#${overseas ? "i-edit" : "i-phone"}"></use></svg>
+         <span>${loginLabel}</span>
+       </button>
+       ${cloudButton}
+       <span class="spacer"></span>
+       <button class="ghost icon-only" type="button" data-edit-account="${index}" title="编辑账号名">
+         <svg><use href="#i-edit"></use></svg>
+       </button>
+       <button class="ghost icon-only danger" type="button" data-remove="${index}" title="删除账号">
+         <svg><use href="#i-trash"></use></svg>
+       </button>`;
+
+  return `
+    <article class="account-row acc-card ${editing ? "is-editing" : ""}" data-index="${index}" data-draft="${account._draft ? "1" : "0"}">
+      <div class="acc-head">
+        <img class="acc-avatar${loggedIn ? "" : " is-empty"}${avatarUrl ? " is-remote" : ""}" src="${escapeAttr(avatarUrl || DEFAULT_AVATAR)}" ${avatarUrl ? `data-avatar-uid="${escapeAttr(avatarKey(account))}" ` : ""}referrerpolicy="no-referrer" alt="" width="44" height="44" />
+        <div class="acc-body">
+          <div class="acc-name">
+            ${nameField}
+            <span class="acc-pill ${loggedIn ? "ok" : "off"}">${loggedIn ? "已登录" : "未登录"}</span>
+            ${overseas ? `<span class="acc-pill os">国际服</span>` : ""}
+            ${account._draft ? `<span class="acc-pill draft">未保存</span>` : ""}
+          </div>
+          ${meta ? `<div class="acc-meta">${meta}</div>` : ""}
+          ${editing ? `<div class="acc-hint">最多 10 个字，仅用于本地显示</div>` : ""}
+          ${editing && !loggedIn ? regionControl : ""}
+        </div>
+      </div>
+      <div class="acc-actions">${actions}</div>
+      ${editing && !loggedIn ? "" : regionControl}
+      <input data-field="stuid" type="hidden" value="${escapeAttr(account.stuid || "")}" />
+      <input data-field="stoken" type="hidden" value="${escapeAttr(account.stoken || "")}" />
+      <input data-field="mid" type="hidden" value="${escapeAttr(account.mid || "")}" />
+      <textarea class="hidden-field" data-field="cookie">${escapeHtml(account.cookie || "")}</textarea>
+      ${overseas ? accountCloudGameHiddenFields(account.cloud_games?.tokens || {}) : accountCloudGameFields(account, index)}
+      <div class="account-login-slot" data-login-slot="${index}"></div>
+    </article>
+  `;
+}
+
+function accountCloudCount(account) {
+  const tokens = account.cloud_games?.tokens || {};
+  return ["genshin", "zzz"].filter((key) => String(tokens[key] || "").trim()).length;
 }
 
 function accountCloudGameFields(account, index) {
@@ -850,13 +1876,6 @@ function accountCloudGameHiddenFields(tokens) {
   `;
 }
 
-function hasAccountCloudToken(account) {
-  const tokens = account.cloud_games?.tokens || {};
-  return Boolean(
-    String(tokens.genshin || "").trim() || String(tokens.zzz || "").trim(),
-  );
-}
-
 function shiftExpandedCloudAccounts(removedIndex) {
   const shifted = new Set();
   expandedCloudAccounts.forEach((index) => {
@@ -873,34 +1892,16 @@ function collectConfig() {
     jitter_minutes: Number($("scheduleJitter").value || 0),
     run_on_start: $("runOnStart").checked,
   };
-  config.features = {
-    game_checkin: $("gameCheckin").checked,
-    cloud_game_checkin: $("cloudGameCheckin").checked,
-    bbs_tasks: $("bbsTasks").checked,
-  };
+  // 任务开关和游戏 / 版块选择都在「任务配置」弹窗里保存时写回，这里保持内存值
+  config.features = config.features || {};
   config.games = config.games || {};
-  config.games.enabled = Array.from(
-    document.querySelectorAll("[data-game]:checked"),
-  ).map((input) => input.dataset.game);
   config.cloud_games = config.cloud_games || {};
-  config.cloud_games.enabled = Array.from(
-    document.querySelectorAll("[data-cloud-game]:checked"),
-  ).map((input) => input.dataset.cloudGame);
-  config.bbs = {
-    ...(config.bbs || {}),
-    checkin: $("bbsCheckin").checked,
-    read: false,
-    like: false,
-    share: false,
-  };
-  config.push = {
-    ...(config.push || {}),
-    error_only: $("pushErrorOnly").checked,
-  };
-  config.push.channels = Array.from(
-    document.querySelectorAll("[data-push-provider]"),
-  )
-    .map((row) => collectPushChannel(row))
+  config.bbs = { ...(config.bbs || {}) };
+  // 「仅失败时推送」在通道弹窗里改，值直接维护在 config 上，不再从 DOM 读
+  config.push = config.push || {};
+  // 通道参数在弹窗里编辑、保存时写回内存，这里只做规整和过滤，
+  // 不能从 DOM 重建，否则弹窗外的通道会被整条丢掉
+  config.push.channels = (config.push.channels || [])
     .map((channel) => cleanPushChannel(channel))
     .filter((channel) => shouldSavePushChannel(channel));
   config.push.enable = config.push.channels.some((channel) => channel.enable);
@@ -908,6 +1909,17 @@ function collectConfig() {
     ...(config.captcha || {}),
     max_retries: Number($("captchaMaxRetries").value || 3),
   };
+  const updateCheckEl = $("updateCheckOnStart");
+  const updateGhEl = $("updateGithubMirror");
+  const updateGhcrEl = $("updateGhcrMirror");
+  if (updateCheckEl || updateGhEl || updateGhcrEl) {
+    config.update = {
+      ...(config.update || {}),
+      check_on_start: updateCheckEl ? Boolean(updateCheckEl.checked) : Boolean(config.update?.check_on_start ?? true),
+      github_mirror: updateGhEl ? String(updateGhEl.value || "").trim() : String(config.update?.github_mirror || "").trim(),
+      ghcr_mirror: updateGhcrEl ? String(updateGhcrEl.value || "").trim() : String(config.update?.ghcr_mirror || "").trim(),
+    };
+  }
   config.captcha.channels = Array.from(
     document.querySelectorAll("[data-captcha-provider]"),
   )
@@ -938,8 +1950,8 @@ function collectPushChannel(row) {
   const channel = emptyPushChannel(provider);
   channel.enable = Boolean(toggle ?.checked);
   row.querySelectorAll("[data-push-field]").forEach((field) => {
-    if (field.dataset.pushField === "smtp_ssl") {
-    channel.smtp_ssl = field.type === "checkbox" ? field.checked: field.value === "true";
+    if (["smtp_ssl", "plain_text"].includes(field.dataset.pushField)) {
+      channel[field.dataset.pushField] = field.type === "checkbox" ? field.checked: field.value === "true";
   } else if (field.type === "checkbox") {
     channel[field.dataset.pushField] = field.checked;
   } else if (field.tagName === "SELECT") {
@@ -960,7 +1972,7 @@ function collectCaptchaChannel(row) {
   channel.enable = Boolean(toggle?.checked);
   row.querySelectorAll("[data-captcha-field]").forEach((field) => {
     if (field.dataset.captchaField === "timeout") {
-      channel.timeout = Number(field.value || 60);
+      channel.timeout = Number(field.value || channel.timeout);
     } else {
       channel[field.dataset.captchaField] = field.value.trim();
     }
@@ -981,969 +1993,31 @@ function collectAccountCloudGames(row) {
   };
 }
 
-function renderShopConfig() {
-  if (!$("shopEnable")) return;
-  const shop = config.shop_exchange || {};
-  $("shopEnable").checked = Boolean(shop.enable ?? false);
-  $("shopRetrySeconds").value = shop.retry_seconds ?? 20;
-  $("shopRetryInterval").value = shop.retry_interval ?? 0.4;
-  $("shopPush").checked = Boolean(shop.push ?? false);
-  if ($("shopGoodsMetric")) {
-    const total = shopGoods.length;
-    const totalPages = Math.max(1, Math.ceil(total / SHOP_PAGE_SIZE));
-    $("shopGoodsMetric").textContent = shopGoodsLoading
-        ? "加载中"
-        : `${total} 件 (共 ${totalPages} 页)`;
-  }
-  if ($("shopPlansMetric"))
-    $("shopPlansMetric").textContent = String((shop.plans || []).length);
-  renderShopGameFilter();
-  renderShopGoods();
-  renderShopGoodsLoadingState();
-  renderShopPlans();
-}
-
-function renderShopGameFilter() {
-  const select = $("shopGameFilter");
-  if (!select) return;
-  select.innerHTML = shopGames
-    .map(
-      (game) =>
-        `<option value="${escapeAttr(game.key)}" ${game.key === shopSelectedGame ? "selected" : ""}>${escapeHtml(game.name)}</option>`,
-    )
-    .join("");
-}
-
-function renderShopGoodsLoadingState() {
-  const select = $("shopGameFilter");
-  const button = $("shopRefreshBtn");
-  if (select) select.disabled = shopGoodsLoading;
-  if (!button) return;
-  const label = button.querySelector("span");
-  button.disabled = shopGoodsLoading;
-  button.classList.toggle("is-loading", shopGoodsLoading);
-  if (label) label.textContent = shopGoodsLoading ? "加载中" : "刷新商品";
-}
-
-function renderShopGoods() {
-  const list = $("shopGoods");
-  if (!list) return;
-
-  // 加载中状态
-  if (shopGoodsLoading) {
-    list.innerHTML = `<div class="empty-state shop-empty shop-loading">
-        <span class="qr-loading" aria-hidden="true"></span>
-        <strong>商品加载中</strong>
-        <span>正在获取商品图片、兑换时间、库存和限购信息。</span>
-      </div>`;
-    renderShopPagination(0);
-    return;
-  }
-
-  // 计算分页
-  const total = shopGoods.length;
-  const totalPages = Math.max(1, Math.ceil(total / SHOP_PAGE_SIZE));
-  if (shopCurrentPage > totalPages) shopCurrentPage = totalPages;
-
-  const start = (shopCurrentPage - 1) * SHOP_PAGE_SIZE;
-  const end = Math.min(start + SHOP_PAGE_SIZE, total);
-  const pageGoods = shopGoods.slice(start, end);
-
-  // 渲染商品卡片
-  if (pageGoods.length) {
-    list.innerHTML = pageGoods
-        .map((good, index) => shopGoodCard(good, start + index))  // 传递全局索引
-        .join("");
-  } else {
-    list.innerHTML = `<div class="empty-state shop-empty">
-        <strong>暂无商品数据</strong>
-        <span>点击刷新商品后，会显示兑换时间、库存、价格和图片。</span>
-      </div>`;
-  }
-
-  bindShopGoodsEvents();
-  renderShopPagination(totalPages);
-}
-
-function renderShopPagination(totalPages) {
-  // 查找或创建分页容器
-  let container = $("shopPagination");
-  const list = $("shopGoods");
-
-  if (!container && list) {
-    container = document.createElement("div");
-    container.id = "shopPagination";
-    container.className = "shop-pagination";
-    list.parentNode.insertBefore(container, list.nextSibling);
-  }
-
-  if (!container) return;
-
-  // 商品总数 <= 每页大小 或 无数据时，隐藏分页
-  if (shopGoods.length <= SHOP_PAGE_SIZE || shopGoods.length === 0) {
-    container.innerHTML = "";
-    container.style.display = "none";
-    return;
-  }
-  container.style.display = "flex";
-
-  // 构建分页 HTML
-  const current = shopCurrentPage;
-  const total = totalPages;
-
-  let html = `
-    <button class="ghost page-btn" data-page="prev" ${current <= 1 ? 'disabled' : ''}>
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M7 1L3 5l4 4" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
-    </button>
-  `;
-
-  // 页码列表（智能显示：首尾 + 当前页前后各2页）
-  const pages = getVisiblePages(current, total);
-  for (const p of pages) {
-    if (p === "...") {
-      html += `<span class="page-ellipsis">…</span>`;
-    } else {
-      html += `<button class="ghost page-btn ${p === current ? 'is-active' : ''}" data-page="${p}">${p}</button>`;
-    }
-  }
-
-  html += `
-    <button class="ghost page-btn" data-page="next" ${current >= total ? 'disabled' : ''}>
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M3 1l4 4-4 4" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
-    </button>
-    <span class="page-info">${current} / ${total}</span>
-  `;
-
-  container.innerHTML = html;
-
-  // 绑定事件
-  container.querySelectorAll("[data-page]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const page = btn.dataset.page;
-      if (page === "prev" && current > 1) {
-        shopCurrentPage = current - 1;
-      } else if (page === "next" && current < total) {
-        shopCurrentPage = current + 1;
-      } else if (page !== "prev" && page !== "next") {
-        shopCurrentPage = Number(page);
-      } else {
-        return;
-      }
-      renderShopGoods();
-      // 滚动到商品列表顶部
-      const listEl = $("shopGoods");
-      if (listEl) listEl.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  });
-}
-
-// 辅助函数：计算可见页码列表
-function getVisiblePages(current, total) {
-  const maxVisible = 7;  // 最多显示7个页码
-  const pages = [];
-
-  if (total <= maxVisible) {
-    for (let i = 1; i <= total; i++) pages.push(i);
-    return pages;
-  }
-
-  pages.push(1);
-  let left = Math.max(2, current - 2);
-  let right = Math.min(total - 1, current + 2);
-
-  if (left > 2) pages.push("...");
-  for (let i = left; i <= right; i++) pages.push(i);
-  if (right < total - 1) pages.push("...");
-  pages.push(total);
-
-  return pages;
-}
-
-function shopGoodCard(good, index) {
-  const soldOut = isShopGoodSoldOut(good);
-  const canAddPlan = canShopGoodAddPlan(good);
-  const exchangeNow = canShopGoodExchangeNow(good);
-  const exchanging = shopExchangeNowGoodsId === String(good.goods_id || "");
-  const exchangeLabel =
-    good.display_status === "sold_out_with_next" ? "下次兑换" : "兑换";
-  const exchangeButtonText = exchanging
-    ? "兑换中"
-    : soldOut
-      ? "已售罄"
-      : exchangeNow
-        ? "兑换"
-        : "即将开启";
-  const exchangeButtonTitle = exchanging
-    ? "正在发送兑换请求"
-    : soldOut
-      ? "商品已售罄"
-      : exchangeNow
-        ? "立即发送兑换请求"
-        : "商品还未开启兑换";
-  const image = good.icon
-    ? `<img src="${escapeAttr(good.icon)}" alt="${escapeAttr(good.goods_name)}" loading="lazy" />`
-    : `<div class="shop-image-fallback">无图</div>`;
-  return `
-    <article class="shop-good ${soldOut ? "is-sold-out" : ""}" data-shop-good="${index}">
-      <div class="shop-good-image">${image}</div>
-      <div class="shop-good-main">
-        <div class="shop-good-title">
-          <strong>${escapeHtml(good.goods_name)}</strong>
-          ${soldOut ? "<span>已售罄</span>" : ""}
-        </div>
-        <div class="shop-good-meta">
-          <span>${exchangeLabel} ${escapeHtml(good.exchange_time || "-")}</span>
-          <span class="${soldOut ? "sold-out" : ""}">${soldOut ? "已售罄" : `库存 ${escapeHtml(good.stock || "-")}`}</span>
-          <span>${escapeHtml(String(good.price ?? 0))} 米游币</span>
-          <span>${escapeHtml(good.limit || "-")}</span>
-        </div>
-      </div>
-      <div class="shop-good-actions">
-        <button class="ghost" type="button" data-shop-add="${index}" title="${canAddPlan ? "加入兑换计划" : "商品已售罄"}" ${canAddPlan ? "" : "disabled"}>
-          <svg><use href="#i-plus"></use></svg>
-          <span>计划</span>
-        </button>
-        <button class="primary ${exchanging ? "is-loading" : ""}" type="button" data-shop-now="${index}" title="${exchangeButtonTitle}" ${exchangeNow && !exchanging ? "" : "disabled"}>
-          <svg><use href="#i-play"></use></svg>
-          <span>${exchangeButtonText}</span>
-        </button>
-      </div>
-    </article>
-  `;
-}
-
-function renderShopPlans() {
-  const list = $("shopPlans");
-  if (!list) return;
-  document
-    .querySelectorAll("details.shop-plan[open]")
-    .forEach((plan) => shopOpenPlans.add(plan.dataset.shopPlan));
-  const plans = config.shop_exchange?.plans || [];
-  list.innerHTML = plans.length
-    ? plans.map((plan, index) => shopPlanRow(plan, index)).join("")
-    : `<div class="empty-state">
-        <strong>暂无兑换计划</strong>
-        <span>从商品列表加入计划后，可设置账号、时间和可选的收货地址或游戏角色。</span>
-      </div>`;
-  bindShopPlanEvents();
-}
-
-function shopPlanRow(plan, index) {
-  const accounts = config.accounts || [];
-  const paused = plan.enable === false;
-  const running = Boolean(shopRunningProgress[String(index)]);
-  const open = shopOpenPlans.has(String(index)) ? "open" : "";
-  const roleDisplay = shopRoleDisplay(plan);
-  const serverDisplay = shopServerDisplay(plan);
-  const accountOptions = accounts.length
-    ? accounts
-        .map((account, accountIndex) => {
-          const selected =
-            Number(plan.account_index || 0) === accountIndex ? "selected" : "";
-          return `<option value="${accountIndex}" ${selected}>${escapeHtml(accountLabel(account))}</option>`;
-        })
-        .join("")
-    : `<option value="0">暂无账号</option>`;
-  return `
-    <details class="shop-plan ${paused ? "is-paused" : ""}" data-shop-plan="${index}" ${open}>
-      <summary class="shop-plan-summary">
-        <span class="shop-plan-title">
-          <strong>${escapeHtml(plan.goods_name || plan.goods_id)}</strong>
-          <small>${escapeHtml(shopPlanStatus(plan, index))}</small>
-        </span>
-        <span class="shop-plan-badges">
-          <span class="plan-badge ${running ? "running" : paused ? "paused" : "active"}">${running ? "兑换中" : paused ? "已暂停" : "自动"}</span>
-          <span class="disclosure" aria-hidden="true"></span>
-        </span>
-      </summary>
-      <div class="shop-plan-body">
-        <div class="shop-plan-head">
-          <label class="check-row">
-            <input data-shop-plan-field="enable" type="checkbox" ${plan.enable !== false ? "checked" : ""} data-autosave />
-            <span>启用该计划</span>
-          </label>
-          <button class="ghost icon-only" type="button" data-shop-remove="${index}" title="删除计划">
-            <svg><use href="#i-trash"></use></svg>
-          </button>
-        </div>
-      <div class="form-grid two compact">
-        <label>
-          <span>执行账号</span>
-          <div class="select-wrapper">
-             <select data-shop-plan-field="account_index" data-autosave>${accountOptions}</select>
-             <svg class="select-arrow" width="12" height="8" aria-hidden="true">
-                 <use href="#arrow-down"/>
-             </svg>
-          </div>
-        </label>
-        <label>
-          <span>兑换时间</span>
-          <input data-shop-plan-field="exchange_at" type="datetime-local" value="${escapeAttr(timestampToLocalInput(plan.exchange_at))}" data-autosave />
-        </label>
-        ${Number(plan.type || 0) !== 2 ? `
-        <label>
-          <span>收货地址</span>
-          <div class="select-wrapper">
-            <select data-shop-plan-field="address_id" data-autosave data-address-select>
-                ${shopPlanAddressSelectHtml(plan)}
-            </select>
-             <svg class="select-arrow" width="12" height="8" aria-hidden="true">
-                 <use href="#arrow-down"/>
-             </svg>
-          </div>
-        </label>` : ""}
-        <div class="readonly-field">
-          <span>游戏角色</span>
-          <strong>${escapeHtml(roleDisplay)}</strong>
-        </div>
-        <div class="readonly-field">
-          <span>服务器</span>
-          <strong>${escapeHtml(serverDisplay)}</strong>
-        </div>
-      </div>
-      <input data-shop-plan-field="auto" type="hidden" value="${plan.auto === false ? "false" : "true"}" />
-      <input data-shop-plan-field="goods_id" type="hidden" value="${escapeAttr(plan.goods_id || "")}" />
-      <input data-shop-plan-field="goods_name" type="hidden" value="${escapeAttr(plan.goods_name || "")}" />
-      <input data-shop-plan-field="icon" type="hidden" value="${escapeAttr(plan.icon || "")}" />
-      <input data-shop-plan-field="price" type="hidden" value="${escapeAttr(plan.price ?? 0)}" />
-      <input data-shop-plan-field="stock" type="hidden" value="${escapeAttr(plan.stock || "")}" />
-      <input data-shop-plan-field="type" type="hidden" value="${escapeAttr(plan.type ?? 0)}" />
-      <input data-shop-plan-field="game" type="hidden" value="${escapeAttr(plan.game || "")}" />
-      <input data-shop-plan-field="device_fp" type="hidden" value="${escapeAttr(plan.device_fp || "")}" />
-      <input data-shop-plan-field="uid" type="hidden" value="${escapeAttr(plan.uid || "")}" />
-      <input data-shop-plan-field="region" type="hidden" value="${escapeAttr(plan.region || "")}" />
-      <input data-shop-plan-field="game_biz" type="hidden" value="${escapeAttr(plan.game_biz || "")}" />
-      <input data-shop-plan-field="role_name" type="hidden" value="${escapeAttr(plan.role_name || "")}" />
-      <input data-shop-plan-field="region_name" type="hidden" value="${escapeAttr(plan.region_name || "")}" />
-      <input data-shop-plan-field="last_result" type="hidden" value="${escapeAttr(plan.last_result || "")}" />
-      <input data-shop-plan-field="last_attempt_key" type="hidden" value="${escapeAttr(plan.last_attempt_key || "")}" />
-      <input data-shop-plan-field="last_run" type="hidden" value="${escapeAttr(plan.last_run || "")}" />
-      <div class="shop-plan-foot">
-        <span>${escapeHtml(shopPlanStatus(plan, index))}</span>
-        <button class="ghost" type="button" data-shop-plan-now="${index}" title="立即执行该兑换计划">
-          <svg><use href="#i-play"></use></svg>
-          <span>立即兑换</span>
-        </button>
-      </div>
-      </div>
-    </details>
-  `;
-}
-
-function bindShopGoodsEvents() {
-  document.querySelectorAll("[data-shop-add]").forEach((button) => {
-    button.addEventListener("click", () =>
-      withButtonLoading(button, "添加中", () =>
-        addShopPlan(shopGoods[Number(button.dataset.shopAdd)]),
-      ),
-    );
-  });
-  document.querySelectorAll("[data-shop-now]").forEach((button) => {
-    button.addEventListener("click", () =>
-      exchangeGoodNow(shopGoods[Number(button.dataset.shopNow)]).catch(
-        (error) => showToast(error.message),
-      ),
-    );
-  });
-}
-
-function bindShopPlanEvents() {
-  document.querySelectorAll("details.shop-plan").forEach((details) => {
-    details.addEventListener("toggle", () => {
-      if (details.open) shopOpenPlans.add(details.dataset.shopPlan);
-      else shopOpenPlans.delete(details.dataset.shopPlan);
-    });
-  });
-  document.querySelectorAll("[data-shop-remove]").forEach((button) => {
-    button.addEventListener("click", () => {
-      collectConfig();
-      config.shop_exchange.plans.splice(Number(button.dataset.shopRemove), 1);
-      renderShopPlans();
-      autoSaveConfig()
-        .then(() => showToast("兑换计划已删除"))
-        .catch((error) => showToast(error.message));
-    });
-  });
-  document.querySelectorAll("[data-shop-plan-now]").forEach((button) => {
-    button.addEventListener("click", () => {
-      collectConfig();
-      withButtonLoading(button, "兑换中", () =>
-        exchangePlanNow(Number(button.dataset.shopPlanNow)),
-      );
-    });
-  });
-  document
-    .querySelectorAll('[data-shop-plan-field="account_index"]')
-    .forEach((select) => {
-      select.addEventListener("change", () => {
-        const row = select.closest("[data-shop-plan]");
-        const index = Number(row?.dataset.shopPlan);
-        collectConfig();
-        refreshShopPlanRole(index)
-          .catch((error) => showToast(error.message))
-          .then(() => refreshShopPlanAddresses(index))
-          .catch((error) => showToast(error.message));
-      });
-    });
-}
-
-function collectShopExchange() {
-  const existing = config?.shop_exchange || {};
-  const shop = {
-    ...(existing || {}),
-    enable: Boolean($("shopEnable")?.checked ?? existing.enable ?? false),
-    retry_seconds: Number(
-      $("shopRetrySeconds")?.value || existing.retry_seconds || 20,
-    ),
-    retry_interval: Number(
-      $("shopRetryInterval")?.value || existing.retry_interval || 0.4,
-    ),
-    push: Boolean($("shopPush")?.checked ?? existing.push ?? false),
-    plans: [],
-  };
-  document.querySelectorAll("[data-shop-plan]").forEach((row) => {
-    const plan = {};
-    row.querySelectorAll("[data-shop-plan-field]").forEach((field) => {
-      const key = field.dataset.shopPlanField;
-      if (key === "enable") plan[key] = field.checked;
-      else if (key === "account_index" || key === "price")
-        plan[key] = Number(field.value || 0);
-      else if (key === "exchange_at")
-        plan[key] = localInputToTimestamp(field.value);
-      else if (key === "auto") plan[key] = field.value !== "false";
-      else plan[key] = field.value.trim();
-    });
-    if (plan.goods_id) shop.plans.push(plan);
-  });
-  return shop;
-}
-
-async function addShopPlan(good) {
-  if (!good) return;
-  if (!canShopGoodAddPlan(good))
-    throw new Error("商品已售罄，不能加入兑换计划");
-
-  const accountIndex = await chooseShopPlanAccount(good);
-  if (accountIndex === null) return;
-
-  collectConfig();
-  config.shop_exchange = config.shop_exchange || {
-    enable: true,
-    retry_seconds: 20,
-    retry_interval: 0.4,
-    plans: [],
-  };
-
-  if (!(config.accounts || [])[accountIndex]?.stuid) {
-    throw new Error("请先添加并登录账号");
-  }
-
-  const existingIndex = config.shop_exchange.plans.findIndex(
-    (p) => p.goods_id === good.goods_id && p.account_index === accountIndex,
-  );
-
-  if (existingIndex >= 0) {
-    showToast("同账号已有相同计划");
-    return;
-  }
-
-  const accountName = accountLabel(config.accounts[accountIndex]);
-  const checkError = await checkShopAccountLogin(accountIndex);
-  if (checkError) {
-    showToast(`${accountName} 登录已过期，请重新登录`);
-    return;
-  }
-
-  const plan = await buildShopPlan(good, accountIndex);
-  config.shop_exchange.plans.push(plan);
-  const planIndex = config.shop_exchange.plans.length - 1;
-  renderShopPlans();
-  // 只为新添加的计划加载地址并自动填充
-  await refreshShopPlanAddresses(planIndex, true);
-  saveConfig("已加入兑换计划").catch((error) => showToast(error.message));
-}
-
-async function loadShopGoods() {
-  const game = $("shopGameFilter")?.value ?? shopSelectedGame;
-  const loadSeq = ++shopGoodsLoadSeq;
-  shopSelectedGame = game;
-  shopGoodsLoading = true;
-  renderShopConfig();
-  try {
-    const data = await api(`/api/shop/goods?game=${encodeURIComponent(game)}`);
-    if (loadSeq !== shopGoodsLoadSeq) return;
-    shopGoods = data.goods || [];
-    shopCurrentPage = 1;  // ← 新增：重置页码
-    if (Array.isArray(data.games) && data.games.length) {
-      shopGames = data.games;
-    }
-    showToast("商品列表已刷新");
-  } finally {
-    if (loadSeq === shopGoodsLoadSeq) {
-      shopGoodsLoading = false;
-      renderShopConfig();
-    }
-  }
-}
-
-async function exchangeGoodNow(good) {
-  if (!good) return;
-  if (isShopGoodSoldOut(good)) throw new Error("商品已售罄，不能兑换");
-  if (!canShopGoodExchangeNow(good)) throw new Error("商品还未开启兑换");
-  collectConfig();
-  const accountIndex = await chooseShopExchangeAccount(good);
-  if (accountIndex === null) return;
-  if (!(config.accounts || [])[accountIndex]?.stuid) {
-    throw new Error("请先添加并登录账号");
-  }
-  shopRequestInFlight = true;
-  shopExchangeNowGoodsId = String(good.goods_id || "");
-  renderShopGoods();
-  try {
-    const plan = await buildShopPlan(good, accountIndex);
-    await exchangePlanNow(plan);
-  } finally {
-    shopExchangeNowGoodsId = "";
-    shopRequestInFlight = false;
-    renderShopGoods();
-  }
-}
-
-async function exchangePlanNow(planOrIndex) {
-  const body =
-    typeof planOrIndex === "number"
-      ? { plan_index: planOrIndex }
-      : { plan: planOrIndex };
-  if (body.plan === null || body.plan === undefined)
-    throw new Error("兑换计划不存在");
-  const response = await api("/api/shop/exchange", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  const result = response.result || {};
-  if (response.config) {
-    config = response.config;
-    config.accounts = (config.accounts || []).map((account) => ({
-      ...account,
-      _draft: false,
-    }));
-    renderConfig();
-  }
-  showToast(`兑换请求完成：${result.message || "未知结果"}`);
-  await refreshStatus();
-}
-
-async function buildShopPlan(good, accountIndex) {
-  const fpData = await api("/api/shop/device-fp");
-  const detail = await api(
-    `/api/shop/good-detail?goods_id=${encodeURIComponent(good.goods_id)}`,
-  );
-  const base = { ...good, ...detail };
-  const plan = {
-    enable: true,
-    auto: true,
-    account_index: accountIndex,
-    goods_id: base.goods_id,
-    goods_name: base.goods_name,
-    icon: base.icon,
-    price: base.price,
-    stock: base.stock,
-    type: Number(base.type || 0),
-    exchange_at: base.exchange_timestamp || Math.floor(Date.now() / 1000),
-    game: base.game || "",
-    game_biz: base.game_biz || "",
-    device_fp: fpData.device_fp || "",
-    uid: "",
-    region: "",
-    role_name: "",
-    region_name: "",
-    address_id: "",
-    last_result: "",
-    last_attempt_key: "",
-    last_run: "",
-  };
-  if (Number(base.type || 0) === 2) {
-    if (!plan.game_biz) {
-      throw new Error("商品详情缺少 game_biz，无法自动匹配游戏角色");
-    }
-    const meta = await api(
-      `/api/shop/account-meta?account_index=${accountIndex}&game_biz=${encodeURIComponent(plan.game_biz)}`,
-    );
-    const role = (meta.roles || [])[0];
-    if (!role) {
-      throw new Error("未找到该商品对应的绑定游戏角色");
-    }
-    plan.uid = role.uid || "";
-    plan.region = role.region || "";
-    plan.role_name = role.nickname || "";
-    plan.region_name = role.region_name || "";
-  }
-  return plan;
-}
-
-async function refreshShopPlanRole(index) {
-  collectConfig();
-  const plan = config.shop_exchange?.plans?.[index];
-  if (!plan || !plan.game_biz) return;
-  const meta = await api(
-    `/api/shop/account-meta?account_index=${plan.account_index}&game_biz=${encodeURIComponent(plan.game_biz)}`,
-  );
-  const role = (meta.roles || [])[0];
-  if (!role) {
-    plan.uid = "";
-    plan.region = "";
-    plan.role_name = "";
-    plan.region_name = "";
-    renderShopPlans();
-    throw new Error("当前账号未找到对应游戏角色");
-  }
-  plan.uid = role.uid || "";
-  plan.region = role.region || "";
-  plan.role_name = role.nickname || "";
-  plan.region_name = role.region_name || "";
-  renderShopPlans();
-  await autoSaveConfig();
-  showToast("游戏角色已更新");
-}
-
-async function refreshShopPlanAddresses(index, autoFill = false) {
-  const plan = config.shop_exchange?.plans?.[index];
-  if (!plan || Number(plan.type || 0) === 2) return;
-  const accountIndex = Number(plan.account_index || 0);
-  const select = document.querySelector(
-    `[data-shop-plan="${index}"] [data-address-select]`,
-  );
-  if (!select) return;
-  const currentValue = plan.address_id || "";
-  select.innerHTML = `<option value="">加载中...</option>`;
-  select.disabled = true;
-  try {
-    const meta = await api(
-      `/api/shop/account-meta?account_index=${accountIndex}`,
-    );
-    const addresses = meta.addresses || [];
-    shopPlanAddressCache.set(accountIndex, addresses);
-    select.innerHTML = buildAddressOptions(addresses, currentValue);
-    // 只在 autoFill=true 时自动填充第一个地址
-    if (autoFill && !currentValue && addresses.length) {
-      const firstId = String(addresses[0].id || "");
-      select.value = firstId;
-      plan.address_id = firstId;
-    } else if (!autoFill && !currentValue && addresses.length) {
-      // 不自动填充时，只在UI上选择第一个作为默认显示
-      const firstId = String(addresses[0].id || "");
-      select.value = firstId;
-    } else if (currentValue && !addresses.some((a) => String(a.id) === currentValue)) {
-      select.innerHTML =
-        `<option value="${escapeAttr(currentValue)}">${escapeHtml(currentValue)}（已失效）</option>` +
-        select.innerHTML;
-      select.value = currentValue;
-    }
-  } catch {
-    select.innerHTML = `<option value="${escapeAttr(currentValue)}">${currentValue ? escapeHtml(currentValue) : "获取地址失败"}</option>`;
-  } finally {
-    select.disabled = false;
-  }
-}
-
-function shopPlanAddressSelectHtml(plan) {
-  const accountIndex = Number(plan.account_index || 0);
-  const cached = shopPlanAddressCache.get(accountIndex);
-  if (!cached) return `<option value="">加载中...</option>`;
-  // 不再自动修改 plan.address_id
-  // 如果 plan.address_id 为空，UI上可以选择第一个，但不写入配置
-  // if (!plan.address_id && cached.length) {
-  //   plan.address_id = String(cached[0].id || "");
-  // }
-  return buildAddressOptions(cached, plan.address_id || "");
-}
-
-function buildAddressOptions(addresses, selectedId) {
-  const options = [];
-  for (const addr of addresses) {
-    const id = String(addr.id || "");
-    const label = [addr.name, addr.address].filter(Boolean).join(" - ");
-    const sel = id === selectedId ? "selected" : "";
-    options.push(
-      `<option value="${escapeAttr(id)}" ${sel}>${escapeHtml(label || id)}</option>`,
-    );
-  }
-  return options.join("");
-}
-
-async function loadAllPlanAddresses({ autoFill = false } = {}) {
-  const plans = config.shop_exchange?.plans || [];
-  const tasks = [];
-  for (let i = 0; i < plans.length; i++) {
-    tasks.push(refreshShopPlanAddresses(i, autoFill).catch(() => {}));
-  }
-  await Promise.all(tasks);
-  // 只在需要自动填充时才保存配置
-  if (autoFill) {
-    autoSaveConfig().catch(() => {});
-  }
-}
-
-function shopRoleDisplay(plan) {
-  if (!plan.uid) return "不需要";
-  return [plan.role_name, plan.uid].filter(Boolean).join(" / ") || plan.uid;
-}
-
-function shopServerDisplay(plan) {
-  if (!plan.region && !plan.game_biz) return "不需要";
-  const readable = plan.region_name
-    ? `${plan.region_name}${plan.region ? ` (${plan.region})` : ""}`
-    : plan.region;
-  return [readable, plan.game_biz].filter(Boolean).join(" / ");
-}
-
-function isShopGoodSoldOut(good) {
-  return Boolean(good?.sold_out);
-}
-
-function canShopGoodAddPlan(good) {
-  if (!isShopGoodSoldOut(good)) return true;
-  return good?.display_status === "sold_out_with_next";
-}
-
-function canShopGoodExchangeNow(good) {
-  if (isShopGoodSoldOut(good)) return false;
-  return good?.display_status === "online" || good?.display_status === "always";
-}
-
-function loggedInAccountChoices() {
-  return (config.accounts || [])
-    .map((account, index) => ({ account, index }))
-    .filter(({ account }) => account?.stuid && account?.cookie);
-}
-
-function chooseShopExchangeAccount(good) {
-  const choices = loggedInAccountChoices();
-  if (!choices.length) {
-    throw new Error("请先添加并登录账号");
-  }
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay";
-    overlay.innerHTML = `
-      <div class="modal-card shop-account-dialog" role="dialog" aria-modal="true" aria-labelledby="shopAccountDialogTitle">
-        <div class="modal-head">
-          <div>
-            <h2 id="shopAccountDialogTitle">选择兑换账号</h2>
-            <p>${escapeHtml(good.goods_name || "商品兑换")}</p>
-          </div>
-          <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
-            <svg><use href="#i-x"></use></svg>
-          </button>
-        </div>
-        <label>
-          <span>执行账号</span>
-          <div class="select-wrapper">
-              <select id="shopExchangeAccountSelect">
-                    ${choices
-              .map(
-                  ({ account, index }) =>
-                    `<option value="${index}">${escapeHtml(accountLabel(account))}</option>`,
-              )
-              .join("")}
-              </select>
-              <svg class="select-arrow" width="12" height="8" aria-hidden="true">
-                <use href="#arrow-down"/>
-              </svg>
-          </div>
-        </label>
-        <div class="modal-actions">
-          <button class="ghost" type="button" data-modal-cancel>取消</button>
-          <button class="primary" type="button" data-modal-confirm>
-            <svg><use href="#i-play"></use></svg>
-            <span>确认兑换</span>
-          </button>
-        </div>
-      </div>
-    `;
-    document.body.insertBefore(overlay, document.querySelector(".toast"));
-    const select = overlay.querySelector("#shopExchangeAccountSelect");
-    const finish = (value) => {
-      overlay.remove();
-      resolve(value);
-    };
-    overlay.querySelectorAll("[data-modal-cancel]").forEach((control) => {
-      control.addEventListener("click", () => finish(null));
-    });
-    overlay
-      .querySelector("[data-modal-confirm]")
-      ?.addEventListener("click", () => finish(Number(select.value)));
-    overlay.addEventListener("click", (event) => {
-      if (event.target === overlay) finish(null);
-    });
-    overlay.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") finish(null);
-      if (event.key === "Enter") finish(Number(select.value));
-    });
-    select.focus();
-  });
-}
-
-function chooseShopPlanAccount(good) {
-  const choices = loggedInAccountChoices();
-  if (!choices.length) {
-    throw new Error("请先添加并登录账号");
-  }
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay";
-    overlay.innerHTML = `
-      <div class="modal-card shop-account-dialog" role="dialog" aria-modal="true" aria-labelledby="shopPlanDialogTitle">
-        <div class="modal-head">
-          <div>
-            <h2 id="shopPlanDialogTitle">选择计划账号</h2>
-            <p>${escapeHtml(good.goods_name || "商品兑换计划")}</p>
-          </div>
-          <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
-            <svg><use href="#i-x"></use></svg>
-          </button>
-        </div>
-        <label>
-          <span>执行账号</span>
-          <div class="select-wrapper">
-          <select id="shopPlanAccountSelect">
-            ${choices
-              .map(
-                ({ account, index }) =>
-                `<option value="${index}">${escapeHtml(accountLabel(account))}</option>`,
-                )
-              .join("")}
-            </select>
-            <svg class="select-arrow" width="12" height="8" aria-hidden="true">
-                <use href="#arrow-down"/>
-            </svg>
-          </div>
-        </label>
-        <div class="modal-actions">
-          <button class="ghost" type="button" data-modal-cancel>取消</button>
-          <button class="primary" type="button" data-modal-confirm>
-            <svg><use href="#i-plus"></use></svg>
-            <span>添加计划</span>
-          </button>
-        </div>
-      </div>
-    `;
-    document.body.insertBefore(overlay, document.querySelector(".toast"));
-    const select = overlay.querySelector("#shopPlanAccountSelect");
-    const finish = (value) => {
-      overlay.remove();
-      resolve(value);
-    };
-    overlay.querySelectorAll("[data-modal-cancel]").forEach((control) => {
-      control.addEventListener("click", () => finish(null));
-    });
-    overlay
-      .querySelector("[data-modal-confirm]")
-      ?.addEventListener("click", () => finish(Number(select.value)));
-    overlay.addEventListener("click", (event) => {
-      if (event.target === overlay) finish(null);
-    });
-    overlay.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") finish(null);
-      if (event.key === "Enter") finish(Number(select.value));
-    });
-    select.focus();
-  });
-}
-
-async function checkShopAccountLogin(accountIndex) {
-  try {
-    const meta = await api(
-      `/api/shop/account-meta?account_index=${accountIndex}`,
-    );
-    const errors = [
-      meta.points_error || "",
-      meta.addresses_error || "",
-    ];
-    for (const err of errors) {
-      if (/未登录|登录失效|cookie.*过期|expired/i.test(err)) {
-        return err;
-      }
-    }
-    return null;
-  } catch (error) {
-    if (/未登录|登录失效|cookie.*过期|expired/i.test(error.message)) {
-      return error.message;
-    }
-    return null;
-  }
-}
-
-async function withButtonLoading(button, loadingText, task) {
-  if (!button) {
-    shopRequestInFlight = true;
-    try {
-      await task();
-    } finally {
-      shopRequestInFlight = false;
-    }
-    return;
-  }
-  if (button.disabled) return;
-  const label = button.querySelector("span");
-  const originalText = label?.textContent || "";
-  shopRequestInFlight = true;
-  button.disabled = true;
-  button.classList.add("is-loading");
-  if (label) label.textContent = loadingText;
-  try {
-    await task();
-  } catch (error) {
-    showToast(error.message);
-  } finally {
-    button.classList.remove("is-loading");
-    button.disabled = false;
-    if (label) label.textContent = originalText;
-    shopRequestInFlight = false;
-  }
-}
-
-function shopPlanStatus(plan, index) {
-  const progress = shopRunningProgress[String(index)];
-  if (progress) {
-    const attempt = Number(progress.attempt || 0);
-    const message = progress.message || "兑换中";
-    return attempt > 0
-      ? `兑换中 · 第 ${attempt} 次尝试 · ${message}`
-      : `兑换中 · ${message}`;
-  }
-  if (plan.last_result) {
-    return `${plan.enable === false ? "已暂停，" : ""}最近结果：${plan.last_result}`;
-  }
-  if (plan.enable === false) return "已暂停";
-  if (plan.exchange_at) {
-    return `等待 ${formatTime(timestampToIso(plan.exchange_at))}`;
-  }
-  return "未设置兑换时间";
-}
-
 function timestampToLocalInput(value) {
   const timestamp = Number(value || 0);
   if (!timestamp) return "";
   const date = new Date((timestamp + 8 * 60 * 60) * 1000);
   const pad = (item) => String(item).padStart(2, "0");
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
 function localInputToTimestamp(value) {
   if (!value) return 0;
-  const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
   if (!match) return 0;
-  const [, year, month, day, hour, minute] = match;
+  const [, year, month, day, hour, minute, second] = match;
   const timestamp = Date.UTC(
     Number(year),
     Number(month) - 1,
     Number(day),
     Number(hour) - 8,
     Number(minute),
-    0,
+    Number(second || 0),
   );
-  return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : 0;
+  if (!Number.isFinite(timestamp)) return 0;
+  const result = Math.floor(timestamp / 1000);
+  const expected = `${year}-${month}-${day}T${hour}:${minute}:${second || "00"}`;
+  return timestampToLocalInput(result) === expected ? result : 0;
 }
 
 function timestampToIso(value) {
@@ -1970,8 +2044,8 @@ function serverConfig({ includeDrafts = true } = {}) {
   for (const channel of pushChannels) {
     if (channel.provider === 'qq' && channel.push_url && typeof channel.push_url === 'string') {
       const url = channel.push_url.trim();
-      if (url && !url.includes('http://')) {
-        throw new Error('QQ 推送的 HTTP API 地址必须包含 "http://"');
+      if (url && !/^https?:\/\//i.test(url)) {
+        throw new Error('QQ 推送的 HTTP API 地址必须以 "http://" 或 "https://" 开头');
       }
     }
   }
@@ -1980,49 +2054,60 @@ function serverConfig({ includeDrafts = true } = {}) {
 }
 
 function validateUniqueAccountUids(accounts) {
+  // 国服和国际服是两套账号体系，UID 只在同一服务器内要求唯一
   const seen = new Map();
   accounts.forEach((account, index) => {
     const uid = String(account.stuid || "").trim();
     if (!uid) return;
-    if (seen.has(uid)) {
+    const key = `${isOverseas(account) ? "os" : "cn"}:${uid}`;
+    if (seen.has(key)) {
       throw new Error(`UID ${uid} 已存在，不能重复添加同一账号`);
     }
-    seen.set(uid, index);
+    seen.set(key, index);
   });
 }
 
 async function saveConfig(message = "配置已保存") {
   const payload = serverConfig({ includeDrafts: true });
   validateUniqueAccountUids(payload.accounts || []);
-  isSavingConfig = true;
-  try {
-    await api("/api/config", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    showToast(message);
-    await loadConfig();
-  } finally {
-    isSavingConfig = false;
-  }
+  await enqueueConfigSave(payload);
+  showToast(message);
+  if (!isSavingConfig) await loadConfig();
 }
 
-async function autoSaveConfig() {
+// 账号变动后服务端会重新绑定兑换计划（下标重算、账号已删除的计划停用），这里把结果同步回界面
+async function refreshShopPlans() {
+  const latest = await api("/api/config");
+  config.shop_exchange = latest.shop_exchange;
+  renderShopConfig();
+}
+
+let configSaveQueue = Promise.resolve();
+let configSavePending = 0;
+function autoSaveConfig() {
   const payload = serverConfig({ includeDrafts: false });
   validateUniqueAccountUids(payload.accounts || []);
+  return enqueueConfigSave(payload);
+}
+function enqueueConfigSave(payload) {
+  const revision = shopRevision;
+  configSavePending += 1;
   isSavingConfig = true;
-  try {
-    await api("/api/config", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  } finally {
-    isSavingConfig = false;
-  }
+  // 按页面操作顺序保存，防止较早的请求晚到，把后一次编辑覆盖掉。
+  const request = configSaveQueue.catch(() => {}).then(() => api("/api/config", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })).then(() => { shopSavedRevision = Math.max(shopSavedRevision, revision); });
+  configSaveQueue = request;
+  return request.finally(() => {
+    configSavePending -= 1;
+    isSavingConfig = configSavePending > 0;
+    updateShopSelection();
+  });
 }
 
 function scheduleAutoSave() {
-  if (!config || isSavingConfig) return;
+  if (!config) return;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
     autoSaveConfig()
@@ -2049,29 +2134,7 @@ async function refreshStatus() {
   $("nextRun").textContent = formatTime(scheduler.next_run);
   $("lastResult").textContent = latestResultText(scheduler, login, logs);
 
-  const runningPlans = new Set(exchangeScheduler.running_plans || []);
-  const runningCount = exchangeScheduler.running_count ?? runningPlans.size;
-  shopRunningProgress = exchangeScheduler.running_progress || {};
-
-  if ($("shopScheduleMetric")) {
-    $("shopScheduleMetric").textContent = runningCount > 0
-      ? "兑换中"
-      : exchangeScheduler.enabled
-        ? "已启用"
-        : "已关闭";
-  }
-  if ($("shopNextRun")) {
-    $("shopNextRun").textContent = formatTime(exchangeScheduler.next_run);
-  }
-  if (
-    shopExchange &&
-    config &&
-    !shopRequestInFlight &&
-    !isEditingShopConfig()
-  ) {
-    config.shop_exchange = shopExchange;
-    renderShopConfig();
-  }
+  receiveShopStatus(exchangeScheduler, shopExchange);
   updateLogs(logs);
 
   if (login.running) {
@@ -2088,6 +2151,12 @@ async function refreshStatus() {
     clearLoginCountdown();
     localLoginPanel = null;
     showToast(login.message || "登录成功");
+    // 扫码登录也走同一条路：先让这张卡片的头像失效，重绘时重新取
+    const loginIndex = login.account_index ?? activeLoginIndex;
+    forgetAccountAvatar({
+      stuid: login.account_data?.stuid || accounts[loginIndex]?.stuid,
+      region: login.account_data?.region || accounts[loginIndex]?.region,
+    });
     if (login.draft) {
       applyDraftLogin(login);
       activeLoginIndex = null;
@@ -2097,13 +2166,14 @@ async function refreshStatus() {
     }
   }
   lastLoginStatus = login.status || "";
+  observeCheckinForStarPrompt(scheduler);
 }
 
 function isEditingShopConfig() {
   const active = document.activeElement;
   return Boolean(
     active?.matches?.(
-      "[data-shop-plan-field], #shopEnable, #shopRetrySeconds, #shopRetryInterval",
+      "#shopEnable, #shopRetrySeconds, #shopRetryInterval, #shopPush",
     ),
   );
 }
@@ -2208,6 +2278,10 @@ function renderLocalLoginPanel(slot, panel) {
       ?.addEventListener("click", resetLoginPanel);
     return;
   }
+  if (panel.mode === "cookie") {
+    renderCookieLoginPanel(slot, panel);
+    return;
+  }
 
   const busy = Boolean(panel.sending || panel.verifying);
   const countdown = Number(panel.countdown || 0);
@@ -2282,6 +2356,154 @@ function renderLocalLoginPanel(slot, panel) {
     ?.addEventListener("click", resetLoginPanel);
 }
 
+// 国际服（HoYoLAB）没有扫码 / 验证码登录，凭证是用户从浏览器里复制的 cookie
+function renderCookieLoginPanel(slot, panel) {
+  const busy = Boolean(panel.verifying);
+  const message = panel.message
+    ? `<p class="login-panel-message ${panel.error ? "error" : ""}" data-login-panel-message>${escapeHtml(panel.message)}</p>`
+    : "";
+  slot.innerHTML = `
+    <div class="inline-login captcha-login-panel cookie-login-panel">
+      <div class="captcha-login-fields">
+        <textarea data-login-cookie="${panel.account_index}" rows="3" spellcheck="false" autocomplete="off" placeholder="ltuid_v2=…; ltoken_v2=…" ${busy ? "disabled" : ""}>${escapeHtml(panel.cookie || "")}</textarea>
+        <p class="login-panel-hint">在浏览器里登录 hoyolab.com，按 F12 打开开发者工具，到「应用（Application）→ Cookie」里找到 ltuid_v2 和 ltoken_v2，连同行头一起复制也可以；复制后点「从剪贴板粘贴」，或直接在输入框里按 Ctrl+V。</p>
+        <p class="login-panel-detect" data-login-detect></p>
+      </div>
+      <div class="captcha-login-actions">
+        <button class="primary" type="button" data-login-submit-cookie="${panel.account_index}" ${busy ? "disabled" : ""}>
+          <svg><use href="#i-save"></use></svg>
+          <span>${busy ? "登录中" : "登录"}</span>
+        </button>
+        <button class="ghost" type="button" data-login-paste-clipboard ${busy ? "disabled" : ""}>从剪贴板粘贴</button>
+        <button class="ghost" type="button" data-login-panel-close ${busy ? "disabled" : ""}>取消</button>
+      </div>
+      ${message}
+    </div>
+  `;
+  slot
+    .querySelector("[data-login-cookie]")
+    ?.addEventListener("input", (event) => {
+      if (localLoginPanel) localLoginPanel.cookie = event.target.value;
+      updateCookieDetect();
+    });
+  slot
+    .querySelector("[data-login-paste-clipboard]")
+    ?.addEventListener("click", () => {
+      readClipboardCookie(panel);
+    });
+  slot
+    .querySelector("[data-login-submit-cookie]")
+    ?.addEventListener("click", () =>
+      submitCookieLogin(panel.account_index).catch((error) =>
+        showToast(error.message),
+      ),
+    );
+  slot
+    .querySelector("[data-login-panel-close]")
+    ?.addEventListener("click", resetLoginPanel);
+  updateCookieDetect();
+}
+
+// 和海外模块的 cookie 解析保持一致：整段请求头、开发者工具表格、JSON、手拼的 name=value
+const HOYOLAB_UID_FIELDS = ["ltuid_v2", "ltuid", "account_id_v2", "account_id"];
+const HOYOLAB_TOKEN_FIELDS = ["ltoken_v2", "ltoken", "cookie_token_v2", "cookie_token"];
+
+function hoyolabCookiePairs(text) {
+  const pairs = new Map();
+  const source = String(text || "").trim();
+  if (!source) return pairs;
+  if (source.startsWith("[") || source.startsWith("{")) {
+    try {
+      const data = JSON.parse(source);
+      const items = Array.isArray(data) ? data : [data];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        if ("name" in item) pairs.set(String(item.name), String(item.value ?? ""));
+        else if (!Array.isArray(data)) {
+          for (const [name, value] of Object.entries(item)) pairs.set(name, String(value ?? ""));
+        }
+      }
+      if (pairs.size) return pairs;
+    } catch {
+      // 不是 JSON，按普通 cookie 文本继续解析
+    }
+  }
+  const header = source.match(/^\s*cookie\s*[:：]\s*(.+)$/im);
+  for (const line of (header ? header[1] : source).split(/[;\r\n]+/)) {
+    const row = line.trim();
+    if (!row) continue;
+    // 开发者工具里框选 cookie 表格复制出来是「名称\t值\t域\t路径…」
+    const cells = row.split("\t");
+    const pair = cells.length > 1 ? `${cells[0].trim()}=${cells[1].trim()}` : row;
+    const index = pair.indexOf("=");
+    if (index <= 0) continue;
+    const name = pair.slice(0, index).trim();
+    const value = pair.slice(index + 1).trim().replace(/^"(.*)"$/, "$1").trim();
+    if (value && /^[A-Za-z0-9_.-]+$/.test(name)) pairs.set(name, value);
+  }
+  return pairs;
+}
+
+function describeHoyolabCookie(text) {
+  const pairs = hoyolabCookiePairs(text);
+  const uidField = HOYOLAB_UID_FIELDS.find((name) => pairs.get(name)) || "";
+  // 只回报命中的字段名，不把 token 的值显示到页面上
+  return {
+    uid: uidField ? pairs.get(uidField) : "",
+    token: HOYOLAB_TOKEN_FIELDS.find((name) => pairs.get(name)) || "",
+  };
+}
+
+function setCookieDetect(text, state) {
+  const node = document.querySelector("[data-login-detect]");
+  if (!node) return;
+  node.textContent = text;
+  if (state) node.dataset.state = state;
+  else delete node.dataset.state;
+}
+
+// 粘贴后立刻告诉用户解析到了什么，不用等签到才发现 cookie 少了一项
+function updateCookieDetect() {
+  const textarea = document.querySelector("[data-login-cookie]");
+  if (!textarea) return;
+  if (!textarea.value.trim()) {
+    setCookieDetect("");
+    return;
+  }
+  const { uid, token } = describeHoyolabCookie(textarea.value);
+  if (uid && token) {
+    setCookieDetect(`已识别 UID ${uid}，凭证 ${token}`, "ok");
+  } else if (uid) {
+    setCookieDetect(`已识别 UID ${uid}，但没有找到 ltoken_v2`, "warn");
+  } else if (token) {
+    setCookieDetect("已找到 token，但没有找到 ltuid_v2", "warn");
+  } else {
+    setCookieDetect("还没有识别到 ltuid_v2 / ltoken_v2", "warn");
+  }
+}
+
+async function readClipboardCookie(panel) {
+  let text = "";
+  try {
+    // 本地控制台（127.0.0.1 / localhost）属于安全上下文，浏览器会放行；换域名访问时可能被拒
+    text = await navigator.clipboard.readText();
+  } catch {
+    setCookieDetect("浏览器不允许读取剪贴板，请点一下输入框再按 Ctrl+V 粘贴", "error");
+    return;
+  }
+  if (!text.trim()) {
+    setCookieDetect("剪贴板是空的，请先在浏览器里复制 HoYoLAB 的 cookie", "error");
+    return;
+  }
+  const textarea = document.querySelector(`[data-login-cookie="${panel.account_index}"]`);
+  if (!textarea) return;
+  textarea.value = text.trim();
+  panel.cookie = textarea.value;
+  if (localLoginPanel) localLoginPanel.cookie = panel.cookie;
+  textarea.focus();
+  updateCookieDetect();
+}
+
 function updateLogs(logs) {
   const logBox = $("logs");
   const wasPinned = logsPinnedToBottom || isScrolledNearBottom(logBox);
@@ -2310,6 +2532,11 @@ async function showLoginMethods(accountIndex) {
   if (!account) {
     throw new Error("请先添加账号");
   }
+  // 国际服只有粘贴 cookie 一种登录方式，不需要先选
+  if (isOverseas(account)) {
+    showCookieLogin(accountIndex);
+    return;
+  }
   clearLoginCountdown();
   lastLoginStatus = "";
   activeLoginIndex = accountIndex;
@@ -2332,6 +2559,21 @@ function showCaptchaLogin(accountIndex) {
   activeLoginIndex = accountIndex;
   renderLoginSlot({ running: false, status: "idle" }, { forceLocal: true });
   document.querySelector(`[data-login-phone="${accountIndex}"]`)?.focus();
+}
+
+function showCookieLogin(accountIndex) {
+  clearLoginCountdown();
+  lastLoginStatus = "";
+  localLoginPanel = {
+    account_index: accountIndex,
+    mode: "cookie",
+    cookie: "",
+    message: "",
+    error: false,
+  };
+  activeLoginIndex = accountIndex;
+  renderLoginSlot({ running: false, status: "idle" }, { forceLocal: true });
+  document.querySelector(`[data-login-cookie="${accountIndex}"]`)?.focus();
 }
 
 function resetLoginPanel() {
@@ -2644,6 +2886,10 @@ async function submitCaptchaLogin(accountIndex) {
     localLoginPanel = null;
     activeLoginIndex = null;
     showToast(response.message || "登录成功");
+    forgetAccountAvatar({
+      stuid: response.account_data?.stuid || account.stuid,
+      region: account.region,
+    });
     if (response.draft) {
       applyDraftLogin(response);
     } else {
@@ -2662,6 +2908,58 @@ async function submitCaptchaLogin(accountIndex) {
     panel.verifying = false;
     panel.error = true;
     panel.message = error.message || "验证码登录失败";
+    renderLoginSlot({ running: false, status: "idle" }, { forceLocal: true });
+    throw error;
+  }
+}
+
+async function submitCookieLogin(accountIndex) {
+  collectConfig();
+  const account = config.accounts[accountIndex];
+  const panel = localLoginPanel;
+  if (!account || !panel || panel.account_index !== accountIndex) {
+    throw new Error("请先选择登录方式");
+  }
+  panel.cookie = String(
+    document.querySelector(`[data-login-cookie="${accountIndex}"]`)?.value ??
+      panel.cookie ??
+      "",
+  ).trim();
+  if (!panel.cookie) {
+    throw new Error("请粘贴 HoYoLAB 的 cookie");
+  }
+  panel.verifying = true;
+  panel.error = false;
+  panel.message = "正在登录";
+  renderLoginSlot({ running: false, status: "idle" }, { forceLocal: true });
+  try {
+    const response = await api("/api/login/cookie", {
+      method: "POST",
+      body: JSON.stringify({
+        account_index: accountIndex,
+        cookie: panel.cookie,
+        draft: Boolean(account._draft),
+        account: stripClientAccount(account),
+      }),
+    });
+    localLoginPanel = null;
+    activeLoginIndex = null;
+    showToast(response.message || "登录成功");
+    // 先清掉旧头像，下面的重绘会把新账号的头像重新取回来
+    forgetAccountAvatar({
+      stuid: response.account_data?.stuid || account.stuid,
+      region: response.account_data?.region || account.region,
+    });
+    if (response.draft) {
+      applyDraftLogin(response);
+    } else {
+      await loadConfig();
+    }
+    renderLoginSlot({ running: false, status: "idle" });
+  } catch (error) {
+    panel.verifying = false;
+    panel.error = true;
+    panel.message = error.message || "Cookie 登录失败";
     renderLoginSlot({ running: false, status: "idle" }, { forceLocal: true });
     throw error;
   }
@@ -2722,16 +3020,6 @@ async function runNow() {
   await refreshStatus();
 }
 
-async function testPushNow() {
-  await autoSaveConfig();
-  const response = await api("/api/push/test", {
-    method: "POST",
-    body: "{}",
-  });
-  showToast(response.result || "推送测试已完成");
-  await refreshStatus();
-}
-
 function addAccount() {
   collectConfig();
   config.accounts.push(emptyAccount(nextAccountName()));
@@ -2741,11 +3029,13 @@ function addAccount() {
     `.account-row[data-index="${editingAccountIndex}"]`,
   );
   row?.querySelector('[data-field="name"]')?.focus();
+  revealAccount(editingAccountIndex);
 }
 
 function emptyAccount(name) {
   return {
     name,
+    region: "cn",
     cookie: "",
     stuid: "",
     stoken: "",
@@ -2788,12 +3078,14 @@ function applyDraftLogin(login) {
     stuid: accountData.stuid || "",
     stoken: accountData.stoken || "",
     mid: accountData.mid || "",
+    region: accountData.region || account.region || "cn",
     _draft: true,
   });
   editingAccountIndex = index;
   renderAccounts();
   const row = document.querySelector(`.account-row[data-index="${index}"]`);
   row?.querySelector('[data-field="name"]')?.focus();
+  revealAccount(index);
 }
 
 function accountLabel(account) {
@@ -2887,9 +3179,67 @@ function switchView(view) {
       actions.dataset.viewActions !== activeView,
     );
   });
-  if (activeView === "shop" && !shopGoods.length) {
+  if (activeView === "shop") renderShopPlans(false);
+  if (activeView === "shop" && !shopGoods.length && !shopGoodsLoading) {
     loadShopGoods().catch((error) => showToast(error.message));
   }
+  scheduleLogFit();
+}
+
+// 左侧各栏的展开状态记在浏览器里；从没记过就保持 HTML 里默认展开的前两栏
+function readPanelState() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PANEL_STATE_KEY) || "null");
+    return saved && typeof saved === "object" ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePanelState(panels) {
+  const state = {};
+  panels.forEach((panel) => {
+    state[panel.dataset.panel] = panel.open;
+  });
+  try {
+    localStorage.setItem(PANEL_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // 隐私模式等拿不到存储时，只是不记忆
+  }
+}
+
+function initPanelState() {
+  const panels = Array.from(document.querySelectorAll("details.panel[data-panel]"));
+  const saved = readPanelState();
+  panels.forEach((panel) => {
+    const open = saved?.[panel.dataset.panel];
+    if (typeof open === "boolean") panel.open = open;
+    // 每次都按页面上所有栏的当前状态整体写入，恢复时触发的 toggle 也只会写回同样的值
+    panel.addEventListener("toggle", () => savePanelState(panels));
+  });
+}
+
+// 日志栏：页面滚动时贴在可视区右侧，高度补满到窗口底部（窄屏不处理）
+function fitLogPanel() {
+  const side = document.querySelector(".side-column");
+  if (!side) return;
+  if (window.innerWidth <= 860 || side.offsetParent === null) {
+    side.classList.remove("is-fitted");
+    side.style.removeProperty("height");
+    return;
+  }
+  const top = Math.max(side.getBoundingClientRect().top, LOG_PANEL_TOP);
+  side.style.height = `${Math.max(window.innerHeight - top - LOG_PANEL_GAP, 320)}px`;
+  side.classList.add("is-fitted");
+}
+
+function scheduleLogFit() {
+  if (logFitQueued || typeof requestAnimationFrame !== "function") return;
+  logFitQueued = true;
+  requestAnimationFrame(() => {
+    logFitQueued = false;
+    fitLogPanel();
+  });
 }
 function initSelectArrows() {
   // 使用 mousedown 切换旋转状态（比 click 更早触发，且不会干扰下拉展开）
@@ -2956,64 +3306,979 @@ function injectArrowSymbol() {
   document.body.prepend(svg);
 }
 
-function bindEvents() {
-  document
-    .querySelectorAll("summary button, summary input")
-    .forEach((control) => {
-      control.addEventListener("click", (event) => event.stopPropagation());
+// ---------------------------------------------------------------------------
+// 设备信息
+// ---------------------------------------------------------------------------
+const DEVICE_FP_TAGS = {
+  server: { tone: "ok", label: "服务器签发" },
+  imported: { tone: "ok", label: "真机导入" },
+};
+
+async function loadDevice() {
+  try {
+    deviceInfo = await api("/api/device");
+    deviceError = "";
+  } catch (error) {
+    deviceError = `设备信息读取失败：${error.message}`;
+  }
+  renderDevicePanel();
+}
+
+function deviceFpTag(info) {
+  if (!info.fp) return { tone: "warn", label: "未获取" };
+  return DEVICE_FP_TAGS[info.fp_source] || { tone: "warn", label: "来源不明" };
+}
+
+function formatDeviceTime(seconds) {
+  const value = Number(seconds);
+  if (!value) return "";
+  const date = new Date(value * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function deviceFpNote(info) {
+  if (!info.fp) {
+    return "还没有 device_fp：请求里不会带 x-rpc-device_fp（不会拿随机值冒充），可点「向服务器申请」，或在下方导入真机的。";
+  }
+  if (!info.trusted_fp) {
+    return "这枚 device_fp 来源不明（多半是旧版本随机生成的），下次任务会向服务器重新申请并替换；如果它是你自己填的真机值，请改用下方「导入」保留。";
+  }
+  const when = formatDeviceTime(info.fp_time);
+  return when ? `device_fp 取得于 ${when}。` : "";
+}
+
+function renderDevicePanel() {
+  const host = $("devicePanel");
+  if (!host) return;
+  const info = deviceInfo;
+  if (!info) {
+    host.innerHTML = `<p class="task-note">${escapeHtml(deviceError || "正在读取设备信息…")}</p>`;
+    return;
+  }
+  const tag = deviceFpTag(info);
+  const disabled = deviceBusy ? "disabled" : "";
+  const label = (task, idle, busy) => (deviceBusy === task ? busy : idle);
+  const system = info.os_version
+    ? `Android ${escapeHtml(info.os_version)}${info.sdk ? ` · SDK ${escapeHtml(info.sdk)}` : ""}`
+    : "-";
+  host.innerHTML = `
+    <div class="device-facts">
+      <div class="device-fact">
+        <span>设备</span>
+        <div>
+          <strong>${escapeHtml(info.name || info.model || "-")}</strong>
+          <em class="device-tag">${info.source === "imported" ? "真机导入" : "预设机型"}</em>
+          ${info.has_ua ? '<em class="device-tag ok">含真机 UA</em>' : ""}
+        </div>
+      </div>
+      <div class="device-fact"><span>系统</span><div>${system}</div></div>
+      <div class="device-fact"><span>device_id</span><code>${escapeHtml(info.id || "-")}</code></div>
+      <div class="device-fact">
+        <span>device_fp</span>
+        <div>
+          <code>${escapeHtml(info.fp || "-")}</code>
+          <em class="device-tag ${tag.tone}">${tag.label}</em>
+        </div>
+      </div>
+    </div>
+    <p class="task-note">${escapeHtml(deviceFpNote(info))}</p>
+    <div class="device-actions">
+      <button class="ghost" type="button" data-device-action="fp" ${disabled}>
+        <svg><use href="#i-refresh"></use></svg>
+        <span>${label("fp", "向服务器申请 fp", "申请中…")}</span>
+      </button>
+      <button class="ghost" type="button" data-device-action="reset" ${disabled}>
+        <svg><use href="#i-phone"></use></svg>
+        <span>${label("reset", "换一台虚拟设备", "生成中…")}</span>
+      </button>
+    </div>
+    <label class="device-import">
+      <span>导入真机信息</span>
+      <textarea
+        id="deviceImportText"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="粘贴米游社 App 请求的整段请求头、Copy as cURL，或含 device_id / device_fp 的 JSON"
+      >${escapeHtml(deviceImportDraft)}</textarea>
+    </label>
+    <p class="task-note">导入的 device_id、机型、系统版本、UA 会优先于预设使用；其中的 device_fp 视为可信，不会被覆盖。</p>
+    <div class="device-actions">
+      <button class="primary" type="button" data-device-action="import" ${disabled}>
+        <svg><use href="#i-save"></use></svg>
+        <span>${label("import", "导入", "导入中…")}</span>
+      </button>
+    </div>
+  `;
+}
+
+// 同一时间只做一件事；面板整块重绘，导入框里没提交的文字存在 deviceImportDraft 里
+async function runDeviceAction(task, work) {
+  if (deviceBusy) return;
+  deviceBusy = task;
+  renderDevicePanel();
+  try {
+    await work();
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    deviceBusy = "";
+    renderDevicePanel();
+  }
+}
+
+function requestDeviceFp() {
+  return runDeviceAction("fp", async () => {
+    const data = await api("/api/device/fp", { method: "POST", body: "{}" });
+    deviceInfo = data.device;
+    showToast("已向服务器申请到新的 device_fp");
+  });
+}
+
+function importDeviceInfo() {
+  const text = deviceImportDraft.trim();
+  if (!text) {
+    showToast("先粘贴要导入的内容");
+    return Promise.resolve();
+  }
+  return runDeviceAction("import", async () => {
+    const data = await api("/api/device/import", {
+      method: "POST",
+      body: JSON.stringify({ text }),
     });
+    deviceInfo = data.device;
+    deviceImportDraft = "";
+    const changed = data.changed || [];
+    showToast(changed.length ? `已导入：${changed.join("、")}` : "导入的内容与当前设备一致，没有变化");
+  });
+}
+
+async function resetDevice() {
+  const model = await chooseDeviceResetModel();
+  if (model === null) return;
+  await runDeviceAction("reset", async () => {
+    const data = await api("/api/device/reset", {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    });
+    deviceInfo = data.device;
+    renderDevicePanel();
+    // 新设备没有 fp，顺手申请；失败也不回滚，下次任务会再试
+    try {
+      const issued = await api("/api/device/fp", { method: "POST", body: "{}" });
+      deviceInfo = issued.device;
+      showToast(`已换成 ${deviceInfo.name}，并取得新的 device_fp`);
+    } catch (error) {
+      showToast(`已换成 ${deviceInfo.name}，但 device_fp 申请失败：${error.message}`);
+    }
+  });
+}
+
+// 选一台预设机型（空字符串 = 随机）；取消返回 null
+function chooseDeviceResetModel() {
+  const presets = deviceInfo?.presets || [];
+  const current = deviceInfo?.model || "";
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="deviceResetTitle">
+        <div class="modal-head">
+          <div>
+            <h2 id="deviceResetTitle">换一台虚拟设备</h2>
+            <p>会生成新的 device_id，旧的 device_fp 作废并重新申请；账号凭证不会被清除。</p>
+          </div>
+          <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
+            <svg><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <label>
+          <span>机型</span>
+          <div class="select-wrapper">
+            <select id="deviceResetModel">
+              <option value="">随机（从预设中任选）</option>
+              ${presets
+                .map(
+                  (preset) =>
+                    `<option value="${escapeAttr(preset.model)}">${escapeHtml(preset.label)}（Android ${escapeHtml(preset.os_version)}）${preset.model === current ? " · 当前" : ""}</option>`,
+                )
+                .join("")}
+            </select>
+            <svg class="select-arrow" width="12" height="8" aria-hidden="true">
+              <use href="#arrow-down"/>
+            </svg>
+          </div>
+        </label>
+        <div class="modal-actions">
+          <button class="ghost" type="button" data-modal-cancel>取消</button>
+          <button class="primary" type="button" data-modal-confirm>
+            <svg><use href="#i-phone"></use></svg>
+            <span>确认更换</span>
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.insertBefore(overlay, document.querySelector(".toast"));
+    const select = overlay.querySelector("#deviceResetModel");
+    const finish = (value) => {
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.querySelectorAll("[data-modal-cancel]").forEach((control) => {
+      control.addEventListener("click", () => finish(null));
+    });
+    overlay
+      .querySelector("[data-modal-confirm]")
+      ?.addEventListener("click", () => finish(select.value));
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) finish(null);
+    });
+    overlay.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") finish(null);
+    });
+    select.focus();
+  });
+}
+
+function bindDeviceEvents() {
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-device-action]");
+    if (!button || button.disabled) return;
+    const action = button.dataset.deviceAction;
+    if (action === "fp") requestDeviceFp();
+    else if (action === "import") importDeviceInfo();
+    else if (action === "reset") resetDevice();
+  });
+  document.addEventListener("input", (event) => {
+    if (event.target?.id === "deviceImportText") deviceImportDraft = event.target.value;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 版本检查与自动更新
+// ---------------------------------------------------------------------------
+const UPDATE_MODE_LABELS = {
+  docker: "Docker 容器",
+  git: "Git 源码部署",
+  source: "源码包部署",
+};
+
+function formatIsoTime(isoText) {
+  const text = String(isoText || "").trim();
+  if (!text) return "";
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) return text;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function updateTopbarBadge() {
+  const badgeBtn = $("updateBadgeBtn");
+  const badgeText = $("updateBadgeText");
+  const summaryNote = $("updateSummaryNote");
+  const check = updateState?.check;
+  const hasUpdate = Boolean(check?.has_update);
+  if (badgeBtn) {
+    badgeBtn.classList.toggle("is-hidden", !hasUpdate);
+  }
+  if (badgeText && hasUpdate) {
+    const shortSha = check?.remote?.short_commit || "";
+    badgeText.textContent = shortSha ? `新版本 ${shortSha}` : "有新版本";
+  }
+  if (summaryNote) {
+    if (updateState?.status === "restarting") {
+      summaryNote.textContent = "正在重启服务以应用新版本…";
+    } else if (updateState?.running) {
+      summaryNote.textContent = updateState.message || "正在更新…";
+    } else if (hasUpdate && check?.remote?.short_commit) {
+      summaryNote.textContent = `发现新提交 ${check.remote.short_commit}`;
+    } else if (check?.remote?.short_commit) {
+      summaryNote.textContent = `已是最新 (${check.remote.short_commit})`;
+    } else {
+      summaryNote.textContent = "检测 GitHub 最新提交与一键更新";
+    }
+  }
+}
+
+async function loadUpdateStatus() {
+  try {
+    updateState = await api("/api/update/status");
+    updateError = "";
+  } catch (error) {
+    updateError = `更新状态读取失败：${error.message}`;
+  }
+  renderUpdatePanel();
+  updateTopbarBadge();
+  if (updateState?.running) {
+    startUpdatePolling();
+  } else if (updateState?.status === "restarting") {
+    waitForServerRestart();
+  } else if (!updateStartupSynced && updateState && !updateState.check && (config?.update?.check_on_start ?? true)) {
+    // 启动后台自动检测约 2 秒后完成，稍后静默同步一次展示结果
+    updateStartupSynced = true;
+    setTimeout(() => {
+      if (!updateState?.check && !updateBusy) {
+        loadUpdateStatus().catch(() => {});
+      }
+    }, 3500);
+  }
+}
+
+function currentUpdateMirrorDraft() {
+  const ghInput = $("updateGithubMirror");
+  const ghcrInput = $("updateGhcrMirror");
+  return {
+    github_mirror: ghInput ? String(ghInput.value || "").trim() : String(config?.update?.github_mirror || updateState?.config?.github_mirror || "").trim(),
+    ghcr_mirror: ghcrInput ? String(ghcrInput.value || "").trim() : String(config?.update?.ghcr_mirror || updateState?.config?.ghcr_mirror || "").trim(),
+  };
+}
+
+function renderUpdatePanel() {
+  const host = $("updatePanel");
+  if (!host) return;
+  const state = updateState;
+  if (!state) {
+    host.innerHTML = `<p class="task-note">${escapeHtml(updateError || "正在读取版本信息…")}</p>`;
+    return;
+  }
+  const local = state.local || {};
+  const check = state.check || null;
+  const remote = check?.remote || null;
+  const mode = local.mode || "source";
+  const modeLabel = UPDATE_MODE_LABELS[mode] || mode;
+  const isBusy = Boolean(updateBusy || state.running || state.status === "restarting");
+  const disabled = isBusy ? "disabled" : "";
+  const canApply = Boolean(local.can_auto_update) && !local.dirty;
+
+  let modeTag = '<em class="device-tag ok">支持一键更新</em>';
+  if (mode === "docker" && !local.docker_socket_available) {
+    modeTag = '<em class="device-tag warn">未挂载 docker.sock</em>';
+  } else if (local.dirty) {
+    modeTag = '<em class="device-tag warn">存在未提交修改</em>';
+  }
+
+  const localCommit = local.short_commit || "未知";
+  const localTime = formatIsoTime(local.commit_time);
+  const localMeta = [
+    local.branch && mode === "git" ? `分支 ${local.branch}` : "",
+    localTime ? localTime : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  let remoteHtml = '<span class="update-muted">尚未检查，点击下方「检查更新」获取最新提交</span>';
+  if (remote) {
+    const statusTag = check.has_update
+      ? '<em class="device-tag warn">有新版本</em>'
+      : '<em class="device-tag ok">已是最新</em>';
+    const sourceTag = remote.source ? `<em class="device-tag">${escapeHtml(remote.source)}</em>` : "";
+    const remoteTime = formatIsoTime(remote.commit_time);
+    remoteHtml = `
+      <div>
+        <a class="update-link" href="${escapeAttr(remote.url || "#")}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(remote.short_commit || "-")}</code></a>
+        ${statusTag}
+        ${sourceTag}
+      </div>
+      ${remote.commit_message ? `<div class="update-commit-msg">${escapeHtml(remote.commit_message)}</div>` : ""}
+      ${remoteTime ? `<div class="update-muted">${escapeHtml(remoteTime)}${check.checked_at ? ` · 检测于 ${escapeHtml(check.checked_at)}` : ""}</div>` : ""}
+    `;
+  }
+
+  const newCommits = check?.has_update && Array.isArray(check.new_commits) ? check.new_commits : [];
+  const commitsHtml = newCommits.length
+    ? `
+      <div class="update-commits">
+        <strong>待更新提交（最近 ${newCommits.length} 条）</strong>
+        <ul>
+          ${newCommits
+            .map(
+              (item) => `
+                <li>
+                  <a class="update-link" href="${escapeAttr(item.url || "#")}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(item.short_sha || "")}</code></a>
+                  <span>${escapeHtml(item.message || "")}</span>
+                </li>
+              `,
+            )
+            .join("")}
+        </ul>
+      </div>
+    `
+    : "";
+
+  let statusHtml = "";
+  const statusMsg = updateError || (state.status && state.status !== "idle" && state.status !== "checked" ? state.message : "");
+  if (statusMsg) {
+    const tone = updateError || state.status === "error"
+      ? "error"
+      : state.status === "restarting" || state.running
+        ? "info"
+        : "ok";
+    statusHtml = `<p class="update-status ${tone}">${escapeHtml(statusMsg)}</p>`;
+  }
+
+  let warningHtml = "";
+  if (mode === "docker" && !local.docker_socket_available) {
+    const cmd = state.manual_command || check?.manual_command || "docker compose pull && docker compose up -d";
+    warningHtml = `
+      <div class="update-command-box">
+        <div class="update-command-head">
+          <span>当前容器无法访问 /var/run/docker.sock（${escapeHtml(local.docker_socket_error || "未挂载或无权限")}），请在宿主机执行：</span>
+          <button class="ghost" type="button" data-update-action="copy-cmd">复制命令</button>
+        </div>
+        <pre id="updateManualCmd">${escapeHtml(cmd)}</pre>
+      </div>
+    `;
+  } else if (local.dirty) {
+    warningHtml = `<p class="task-note">检测到未提交的本地代码修改（${escapeHtml((local.dirty_files || []).slice(0, 4).join("、"))}），自动更新已锁定以防覆盖。</p>`;
+  }
+
+  const cfgUpdate = config?.update || state.config || {};
+  const checkOnStart = Boolean(cfgUpdate.check_on_start ?? true);
+  const ghMirror = String(cfgUpdate.github_mirror || "");
+  const ghcrMirror = String(cfgUpdate.ghcr_mirror || "");
+
+  const applyIdleText =
+    mode === "docker"
+      ? check?.has_update
+        ? "拉取新镜像并重建"
+        : "重新拉取镜像"
+      : check?.has_update
+        ? "拉取新版本并重启"
+        : "重新拉取更新";
+  const applyBtnClass = check?.has_update ? "primary" : "ghost";
+  const applyLabel =
+    state.status === "restarting"
+      ? "重启中…"
+      : updateBusy === "apply" || state.running
+        ? "更新中…"
+        : applyIdleText;
+  const checkLabel = updateBusy === "check" ? "检查中…" : "检查更新";
+
+  host.innerHTML = `
+    <div class="device-facts">
+      <div class="device-fact">
+        <span>部署方式</span>
+        <div>
+          <strong>${escapeHtml(modeLabel)}</strong>
+          ${modeTag}
+        </div>
+      </div>
+      ${
+        mode === "docker" && local.image
+          ? `<div class="device-fact"><span>当前镜像</span><code>${escapeHtml(local.image)}</code></div>`
+          : ""
+      }
+      <div class="device-fact">
+        <span>当前版本</span>
+        <div>
+          <code>${escapeHtml(localCommit)}</code>
+          ${localMeta ? `<span class="update-muted"> · ${escapeHtml(localMeta)}</span>` : ""}
+        </div>
+      </div>
+      <div class="device-fact">
+        <span>最新版本</span>
+        <div>${remoteHtml}</div>
+      </div>
+    </div>
+    ${commitsHtml}
+    ${statusHtml}
+    ${warningHtml}
+    <div class="device-actions">
+      <button class="ghost" type="button" data-update-action="check" ${disabled}>
+        <svg><use href="#i-refresh"></use></svg>
+        <span>${checkLabel}</span>
+      </button>
+      <button
+        class="${applyBtnClass}"
+        type="button"
+        data-update-action="apply"
+        ${disabled || !canApply ? "disabled" : ""}
+      >
+        <svg><use href="#i-download"></use></svg>
+        <span>${applyLabel}</span>
+      </button>
+    </div>
+    <div class="update-settings">
+      <label class="check-row">
+        <input id="updateCheckOnStart" type="checkbox" ${checkOnStart ? "checked" : ""} data-autosave />
+        <span>启动 Web 控制台时自动检查更新</span>
+      </label>
+      <div class="form-grid ${mode === "docker" ? "two" : ""} compact">
+        <label>
+          <span>GitHub 加速前缀（选填）</span>
+          <input
+            id="updateGithubMirror"
+            type="text"
+            value="${escapeAttr(ghMirror)}"
+            placeholder="留空自动回退内置加速源，如 https://gh-proxy.org/"
+            data-autosave
+          />
+        </label>
+        ${
+          mode === "docker"
+            ? `
+          <label>
+            <span>GHCR 镜像加速域名（选填）</span>
+            <input
+              id="updateGhcrMirror"
+              type="text"
+              value="${escapeAttr(ghcrMirror)}"
+              placeholder="留空自动回退 ghcr.nju.edu.cn"
+              data-autosave
+            />
+          </label>
+        `
+            : ""
+        }
+      </div>
+      <p class="task-note">直连 GitHub 或 ghcr.io 失败时会自动尝试国内加速镜像，通常保持留空即可。</p>
+    </div>
+  `;
+}
+
+async function checkForUpdate() {
+  if (updateBusy || updateState?.running) return;
+  updateBusy = "check";
+  updateError = "";
+  renderUpdatePanel();
+  try {
+    const mirrors = currentUpdateMirrorDraft();
+    const data = await api("/api/update/check", {
+      method: "POST",
+      body: JSON.stringify(mirrors),
+    });
+    updateState = data;
+    const remote = data.check?.remote;
+    if (data.check?.has_update) {
+      showToast(`发现新版本 ${remote?.short_commit || ""}（${remote?.source || ""}）`);
+    } else {
+      showToast(`当前已是最新版本（${remote?.short_commit || ""}）`);
+    }
+  } catch (error) {
+    updateError = error.message;
+    showToast(`检查更新失败：${error.message}`);
+  } finally {
+    updateBusy = "";
+    renderUpdatePanel();
+    updateTopbarBadge();
+  }
+}
+
+function confirmUpdateDialog(mode, hasUpdate, remoteSha) {
+  const isDocker = mode === "docker";
+  const title = isDocker ? "拉取最新镜像并重建容器" : "拉取最新版本并重启服务";
+  const desc = isDocker
+    ? `将拉取最新 Docker 镜像（直连失败时自动回退国内加速源），并自动重建当前容器。配置、凭证与日志卷均会保留，期间页面会短暂断开几秒。`
+    : `将拉取 GitHub 最新提交${remoteSha ? `（${remoteSha}）` : ""}，如有依赖变动会自动同步，完成后服务将自动重启并刷新页面。`;
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="updateConfirmTitle">
+        <div class="modal-head">
+          <div>
+            <h2 id="updateConfirmTitle">${escapeHtml(title)}</h2>
+            <p>${escapeHtml(desc)}</p>
+          </div>
+          <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
+            <svg><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        ${!hasUpdate ? '<p class="task-note">当前检测显示已是最新版本，确认仍要重新拉取吗？</p>' : ""}
+        <div class="modal-actions">
+          <button class="ghost" type="button" data-modal-cancel>取消</button>
+          <button class="primary" type="button" data-modal-confirm>
+            <svg><use href="#i-download"></use></svg>
+            <span>确认更新</span>
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.insertBefore(overlay, document.querySelector(".toast"));
+    const finish = (value) => {
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.querySelectorAll("[data-modal-cancel]").forEach((el) => {
+      el.addEventListener("click", () => finish(false));
+    });
+    overlay.querySelector("[data-modal-confirm]")?.addEventListener("click", () => finish(true));
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) finish(false);
+    });
+    overlay.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") finish(false);
+    });
+  });
+}
+
+async function applyUpdate() {
+  if (updateBusy || updateState?.running) return;
+  const mode = updateState?.local?.mode || "source";
+  const hasUpdate = Boolean(updateState?.check?.has_update);
+  const remoteSha = updateState?.check?.remote?.short_commit || "";
+  const ok = await confirmUpdateDialog(mode, hasUpdate, remoteSha);
+  if (!ok) return;
+
+  updateBusy = "apply";
+  updateError = "";
+  renderUpdatePanel();
+  try {
+    const mirrors = currentUpdateMirrorDraft();
+    const data = await api("/api/update/apply", {
+      method: "POST",
+      body: JSON.stringify({ ...mirrors, force: !hasUpdate }),
+    });
+    updateState = data;
+    showToast(mode === "docker" ? "开始拉取最新镜像…" : "开始拉取最新代码…");
+    startUpdatePolling();
+  } catch (error) {
+    updateError = error.message;
+    showToast(`启动更新失败：${error.message}`);
+  } finally {
+    updateBusy = "";
+    renderUpdatePanel();
+    updateTopbarBadge();
+  }
+}
+
+function startUpdatePolling() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(async () => {
+    try {
+      const data = await api("/api/update/status");
+      updateState = data;
+      updateError = "";
+      renderUpdatePanel();
+      updateTopbarBadge();
+      if (data.status === "restarting") {
+        stopUpdatePolling();
+        waitForServerRestart();
+      } else if (!data.running) {
+        stopUpdatePolling();
+        if (data.status === "error") {
+          showToast(`更新失败：${data.message || "未知错误"}`);
+        } else if (data.message) {
+          showToast(data.message);
+        }
+      }
+    } catch {
+      // Docker 重建或本地重启期间连接中断属于正常现象，转入重启等待
+      stopUpdatePolling();
+      waitForServerRestart();
+    }
+  }, 1500);
+}
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function waitForServerRestart() {
+  if (updateRestartTimer) return;
+  showToast("服务正在重启，恢复后将自动刷新页面…");
+  let attempts = 0;
+  const maxAttempts = 60;
+  const probe = async () => {
+    attempts += 1;
+    try {
+      const resp = await fetch("/api/auth/status", { cache: "no-store" });
+      if (resp.ok) {
+        updateRestartTimer = null;
+        showToast("更新完成，正在刷新页面…");
+        if (typeof window !== "undefined" && window.location?.reload) {
+          window.location.reload();
+        }
+        return;
+      }
+    } catch {
+      // 重启中继续等待
+    }
+    if (attempts < maxAttempts) {
+      updateRestartTimer = setTimeout(probe, 1500);
+    } else {
+      updateRestartTimer = null;
+      showToast("等待服务恢复超时，请手动刷新页面查看状态");
+    }
+  };
+  updateRestartTimer = setTimeout(probe, 3000);
+}
+
+function openUpdatePanel() {
+  switchView("dashboard");
+  const panel = document.querySelector('details.panel[data-panel="update"]');
+  if (panel) {
+    panel.open = true;
+    panel.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function copyUpdateManualCommand() {
+  const cmd = updateState?.manual_command || updateState?.check?.manual_command || "";
+  if (!cmd) return;
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    navigator.clipboard
+      .writeText(cmd)
+      .then(() => showToast("已复制更新命令"))
+      .catch(() => showToast("复制失败，请手动选中复制"));
+  } else {
+    showToast("请手动选中上方命令复制");
+  }
+}
+
+function bindUpdateEvents() {
+  const badgeBtn = $("updateBadgeBtn");
+  if (badgeBtn) {
+    badgeBtn.addEventListener("click", () => openUpdatePanel());
+  }
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-update-action]");
+    if (!button || button.disabled) return;
+    const action = button.dataset.updateAction;
+    if (action === "check") checkForUpdate();
+    else if (action === "apply") applyUpdate();
+    else if (action === "copy-cmd") copyUpdateManualCommand();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Star 引导弹窗
+// ---------------------------------------------------------------------------
+function readStarPromptState() {
+  if (typeof localStorage === "undefined") {
+    return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+  }
+  try {
+    const raw = localStorage.getItem(STAR_PROMPT_KEY);
+    if (!raw) {
+      return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+    }
+    return {
+      hasRunCheckin: Boolean(parsed.hasRunCheckin),
+      shownCount: Number(parsed.shownCount) || 0,
+      lastShownAt: Number(parsed.lastShownAt) || 0,
+      dismissed: Boolean(parsed.dismissed),
+    };
+  } catch {
+    return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+  }
+}
+
+function writeStarPromptState(state) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(STAR_PROMPT_KEY, JSON.stringify(state));
+  } catch {
+    // 无痕模式或禁用存储时静默忽略
+  }
+}
+
+function canShowStarPromptOnRevisit(now = Date.now()) {
+  if (starPromptShownThisVisit) return false;
+  const state = readStarPromptState();
+  if (state.dismissed) return false;
+  if (!state.hasRunCheckin) return false;
+  if (state.lastShownAt && now - state.lastShownAt < STAR_MIN_REVISIT_GAP_MS) {
+    return false;
+  }
+  return true;
+}
+
+function queueStarPrompt(delayMs, reason = "revisit") {
+  if (starPromptShownThisVisit || starPromptTimer) return;
+  const state = readStarPromptState();
+  if (state.dismissed) return;
+  starPromptTimer = setTimeout(() => {
+    starPromptTimer = null;
+    if (starPromptShownThisVisit) return;
+    const latest = readStarPromptState();
+    if (latest.dismissed) return;
+    if (reason === "revisit" && !canShowStarPromptOnRevisit()) return;
+    if (!showStarPromptModal()) {
+      // 当前有其他弹窗或登录遮罩打开时稍后再试，避免叠层打断用户操作
+      queueStarPrompt(10 * 1000, reason);
+    }
+  }, delayMs);
+}
+
+function observeCheckinForStarPrompt(scheduler) {
+  const running = Boolean(scheduler?.running);
+  const lastRun = String(scheduler?.last_run || "");
+  const lastError = String(scheduler?.last_error || "");
+  const justFinished =
+    starPromptStatusInitialized &&
+    !running &&
+    (lastSchedulerRunning || (Boolean(lastRun) && lastRun !== lastSchedulerRunAt));
+
+  if (!starPromptStatusInitialized) {
+    starPromptStatusInitialized = true;
+    // 若后台早已执行过签到（例如老用户升级后打开管理界面），同样纳入下次进入延迟提醒
+    if (lastRun && !running) {
+      const state = readStarPromptState();
+      if (!state.hasRunCheckin) {
+        writeStarPromptState({ ...state, hasRunCheckin: true });
+      }
+      if (canShowStarPromptOnRevisit()) {
+        queueStarPrompt(STAR_REVISIT_DELAY_MS, "revisit");
+      }
+    }
+  } else if (justFinished && !lastError) {
+    const state = readStarPromptState();
+    if (!state.hasRunCheckin) {
+      writeStarPromptState({ ...state, hasRunCheckin: true });
+    }
+    if (!state.dismissed && !starPromptShownThisVisit && state.shownCount === 0) {
+      queueStarPrompt(STAR_FIRST_CHECKIN_DELAY_MS, "first_checkin");
+    }
+  }
+
+  lastSchedulerRunning = running;
+  lastSchedulerRunAt = lastRun;
+}
+
+function showStarPromptModal(now = Date.now()) {
+  if (document.querySelector(".modal-overlay") || document.getElementById("authOverlay")) {
+    return false;
+  }
+  starPromptShownThisVisit = true;
+  const current = readStarPromptState();
+  writeStarPromptState({
+    ...current,
+    hasRunCheckin: true,
+    shownCount: current.shownCount + 1,
+    lastShownAt: now,
+  });
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "starPromptOverlay";
+  overlay.innerHTML = `
+    <div class="modal-card star-modal-card" role="dialog" aria-modal="true" aria-labelledby="starPromptTitle">
+      <div class="modal-head">
+        <div class="star-modal-hero">
+          <span class="star-modal-icon" aria-hidden="true">
+            <svg><use href="#i-star"></use></svg>
+          </span>
+          <div>
+            <h2 id="starPromptTitle">觉得米游签好用吗？</h2>
+            <p>免费开源项目，欢迎去 GitHub 点一颗 Star 支持一下！</p>
+          </div>
+        </div>
+        <button class="ghost icon-only" type="button" data-star-action="snooze" title="稍后再说">
+          <svg><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <p class="star-modal-body">
+        如果签到或兑换功能帮到了你，点个 Star 就是对项目持续维护和适配新接口的最大鼓励。
+      </p>
+      <div class="star-modal-actions">
+        <button class="star-modal-dismiss" type="button" data-star-action="dismiss">
+          已 Star，不再提示
+        </button>
+        <div class="star-modal-right">
+          <button class="ghost" type="button" data-star-action="snooze">稍后再说</button>
+          <a
+            class="primary star-modal-cta"
+            href="${GITHUB_REPO_URL}"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-star-action="go"
+          >
+            <svg><use href="#i-star"></use></svg>
+            <span>去 GitHub 点 Star</span>
+          </a>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.insertBefore(overlay, document.querySelector(".toast"));
+
+  const closeWith = (mode) => {
+    const latest = readStarPromptState();
+    const ts = Date.now();
+    if (mode === "go" || mode === "dismiss") {
+      writeStarPromptState({ ...latest, lastShownAt: ts, dismissed: true });
+      showToast(mode === "go" ? "感谢支持！欢迎在 GitHub 点亮 Star" : "感谢支持，后续不再提示");
+    } else {
+      writeStarPromptState({ ...latest, lastShownAt: ts, dismissed: false });
+    }
+    overlay.remove();
+  };
+
+  overlay.querySelectorAll("[data-star-action]").forEach((el) => {
+    el.addEventListener("click", () => closeWith(el.dataset.starAction));
+  });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeWith("snooze");
+  });
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeWith("snooze");
+  });
+  return true;
+}
+
+function scheduleStarPrompt() {
+  if (starPromptTimer) {
+    clearTimeout(starPromptTimer);
+    starPromptTimer = null;
+  }
+  if (canShowStarPromptOnRevisit()) {
+    queueStarPrompt(STAR_REVISIT_DELAY_MS, "revisit");
+  }
+}
+
+function bindEvents() {
+  bindDeviceEvents();
+  bindUpdateEvents();
+  document.querySelectorAll("summary button, summary input")
+      .forEach((control) => {
+        control.addEventListener("click", (event) => event.stopPropagation());
+      });
+  bindShopEvents();
   document.addEventListener("change", (event) => {
     if (event.target?.matches?.("[data-autosave]")) {
-      if (
-        event.target.id === "gameCheckin" ||
-        event.target.id === "cloudGameCheckin" ||
-        event.target.id === "bbsTasks"
-      ) {
-        updateTaskDependencyState();
-      }
       scheduleAutoSave();
     }
   });
   document.addEventListener("input", (event) => {
     if (
-      event.target?.matches?.(
-        'input[type="time"][data-autosave], input[type="datetime-local"][data-autosave], input[type="number"][data-autosave], input[type="text"][data-autosave], select[data-autosave], [data-account-cloud-token][data-autosave]',
-      )
+        event.target?.matches?.(
+            'input[type="time"][data-autosave], input[type="datetime-local"][data-autosave], input[type="number"][data-autosave], input[type="text"][data-autosave], select[data-autosave], [data-account-cloud-token][data-autosave]',
+        )
     ) {
       scheduleAutoSave();
     }
   });
   $("refreshBtn").addEventListener("click", () => {
     Promise.all([loadConfig(), refreshStatus()]).catch((error) =>
-      showToast(error.message),
+        showToast(error.message),
     );
   });
   $("runBtn").addEventListener("click", () =>
-    runNow().catch((error) => showToast(error.message)),
-  );
-  $("pushTestBtn")?.addEventListener("click", () =>
-    testPushNow().catch((error) => showToast(error.message)),
+      runNow().catch((error) => showToast(error.message)),
   );
   $("logs").addEventListener("scroll", () => {
     logsPinnedToBottom = isScrolledNearBottom($("logs"));
   });
-  $("addAccountBtn").addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    addAccount();
-  });
   document.querySelectorAll("[data-view]").forEach((button) => {
     button.addEventListener("click", () => switchView(button.dataset.view));
   });
-  $("shopRefreshBtn")?.addEventListener("click", () =>
-    loadShopGoods().catch((error) => showToast(error.message)),
-  );
-  $("shopGameFilter")?.addEventListener("change", () =>
-    loadShopGoods().catch((error) => showToast(error.message)),
-  );
+
 }
 
 bindEvents();
+initPanelState();
+if (typeof window !== "undefined") {
+  window.addEventListener("scroll", scheduleLogFit, { passive: true });
+  window.addEventListener("resize", scheduleLogFit);
+}
 switchView(activeView);
 
 // ---------------------------------------------------------------------------
@@ -3117,6 +4382,7 @@ function startApp() {
       }
       showToast(error.message);
     });
+  setInterval(updateShopCountdowns, 1000);
   setInterval(() => {
     refreshStatus().catch((error) => {
       if (isAuthError(error)) {
@@ -3124,6 +4390,7 @@ function startApp() {
       }
     });
   }, 3000);
+  scheduleStarPrompt();
 }
 
 checkAuthAndInit();

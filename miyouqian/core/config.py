@@ -5,28 +5,17 @@ from __future__ import annotations
 
 import copy
 import pathlib
-import random
+import uuid
 from typing import Any
 
 import yaml
 
-from . import crypto
+from .cookies import guess_uid
+from .device import normalize_device
+from .region import REGION_CN, REGION_OS, account_region, normalize_region
 
 SENSITIVE_ACCOUNT_FIELDS = ("cookie", "stuid", "stoken", "mid")
 SUPPORTED_CLOUD_GAME_KEYS = ("genshin", "zzz")
-
-DEFAULT_DEVICE_PRESETS: list[dict[str, str]] = [
-    {"name": "Xiaomi 14", "model": "23127PN0CC"},
-    {"name": "Xiaomi 13", "model": "2211133C"},
-    {"name": "Redmi K70", "model": "2311DRK48C"},
-    {"name": "Redmi K60", "model": "23013RK75C"},
-    {"name": "OnePlus 12", "model": "PJD110"},
-    {"name": "OPPO Find X7", "model": "PHZ110"},
-    {"name": "vivo X100", "model": "V2309A"},
-    {"name": "HONOR 100", "model": "MAA-AN00"},
-    {"name": "HUAWEI Mate 60", "model": "BRA-AL00"},
-    {"name": "Samsung Galaxy S23", "model": "SM-S9110"},
-]
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enable": True,
@@ -37,12 +26,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "log_dir": "logs",
         "log_file": "miyouqian.log",
     },
-    "device": {"id": "", "fp": "", "name": "", "model": "", "presets": DEFAULT_DEVICE_PRESETS},
+    # 设备档案由 core.device 维护：id 本地生成，fp 向服务器申请或导入，其余字段来自机型预设或导入
+    "device": {"id": "", "fp": "", "name": "", "model": ""},
     "features": {"game_checkin": True, "cloud_game_checkin": False, "bbs_tasks": False},
     "captcha": {
         "enable": False,
         "max_retries": 3,
-        "channels": [{"provider": "damagou", "enable": False, "userkey": "", "type": "", "timeout": 60}],
+        "channels": [
+            {"provider": "damagou", "enable": False, "userkey": "", "type": "", "timeout": 60},
+            {"provider": "custom", "enable": False, "url": "", "api_key": "", "timeout": 120},
+        ],
     },
     "schedule": {"enable": False, "time": "09:00", "jitter_minutes": 45, "run_on_start": False},
     "games": {
@@ -78,6 +71,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 5890,
         "password": "",
     },
+    "update": {
+        "check_on_start": True,
+        "github_mirror": "",
+        "ghcr_mirror": "",
+    },
 }
 
 
@@ -95,6 +93,7 @@ def load_config(path: str | pathlib.Path) -> dict[str, Any]:
     normalize_config(config)
     merge_credentials(config, load_credentials(config_path, config))
     normalize_config(config)
+    bind_shop_plan_accounts(config)
     return config
 
 
@@ -142,22 +141,13 @@ def normalize_config(config: dict[str, Any]) -> None:
         config["accounts"] = [accounts]
     for index, account in enumerate(config["accounts"], start=1):
         account["name"] = str(account.get("name") or "")[:10]
+        account["region"] = normalize_region(account.get("region"))
         for field in SENSITIVE_ACCOUNT_FIELDS:
             account.setdefault(field, "")
-    device = config.setdefault("device", {})
-    first_cookie = str(config["accounts"][0].get("cookie", "")) if config["accounts"] else ""
-    presets = device.setdefault("presets", copy.deepcopy(DEFAULT_DEVICE_PRESETS))
-    if not isinstance(presets, list) or not presets:
-        presets = copy.deepcopy(DEFAULT_DEVICE_PRESETS)
-        device["presets"] = presets
-    if not device.get("name") or not device.get("model"):
-        preset = random.choice([item for item in presets if isinstance(item, dict)] or DEFAULT_DEVICE_PRESETS)
-        device["name"] = str(preset.get("name") or DEFAULT_DEVICE_PRESETS[0]["name"])
-        device["model"] = str(preset.get("model") or DEFAULT_DEVICE_PRESETS[0]["model"])
-    if not device.get("id"):
-        device["id"] = crypto.device_id(first_cookie or None)
-    if not device.get("fp"):
-        device["fp"] = crypto.device_fp()
+        if account["region"] == REGION_OS and not account["stuid"] and account.get("cookie"):
+            # 国际服只有 cookie 一项凭证，UID 直接从里面取，手改凭证文件时也不用另填
+            account["stuid"] = guess_uid(str(account["cookie"]))
+    normalize_device(config)
     captcha = config.setdefault("captcha", {})
     captcha["channels"] = normalize_captcha_channels(captcha)
     captcha["enable"] = any(channel.get("enable") for channel in captcha["channels"])
@@ -173,6 +163,13 @@ def normalize_config(config: dict[str, Any]) -> None:
     web.setdefault("host", "127.0.0.1")
     web.setdefault("port", 5890)
     web.setdefault("password", "")
+    update_cfg = config.setdefault("update", {})
+    if not isinstance(update_cfg, dict):
+        update_cfg = {}
+        config["update"] = update_cfg
+    update_cfg["check_on_start"] = parse_bool(update_cfg.get("check_on_start", True))
+    update_cfg["github_mirror"] = str(update_cfg.get("github_mirror") or "").strip()
+    update_cfg["ghcr_mirror"] = str(update_cfg.get("ghcr_mirror") or "").strip()
     features = config.setdefault("features", {})
     features.setdefault("game_checkin", True)
     features.setdefault("cloud_game_checkin", False)
@@ -182,9 +179,19 @@ def normalize_config(config: dict[str, Any]) -> None:
         bbs = {}
         config["bbs"] = bbs
     bbs["checkin"] = parse_bool(bbs.get("checkin", True))
-    bbs["read"] = False
-    bbs["like"] = False
-    bbs["share"] = False
+    raw_forums = bbs.get("forums")
+    if isinstance(raw_forums, list):
+        forums: list[int] = []
+        for item in raw_forums:
+            try:
+                forums.append(int(item))
+            except (TypeError, ValueError):
+                continue
+    else:
+        forums = list(DEFAULT_CONFIG["bbs"]["forums"])
+    bbs["forums"] = forums
+    for key in ("read", "like", "share"):
+        bbs[key] = parse_bool(bbs.get(key, False))
     normalize_shop_exchange(config)
 
 
@@ -206,9 +213,15 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
     if not isinstance(raw_plans, list):
         raw_plans = []
     plans: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for raw in raw_plans:
         if not isinstance(raw, dict):
             continue
+        # 计划靠 id 认人：下标会随删除、排序变化，执行结果不能按下标写回
+        plan_id = str(raw.get("id") or "").strip()
+        if not plan_id or plan_id in seen_ids:
+            plan_id = uuid.uuid4().hex[:12]
+        seen_ids.add(plan_id)
         try:
             account_index = max(int(raw.get("account_index", 0)), 0)
         except (TypeError, ValueError):
@@ -218,9 +231,11 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             exchange_at = 0
         plan = {
+            "id": plan_id,
             "enable": parse_bool(raw.get("enable", True)),
             "auto": parse_bool(raw.get("auto", True)),
             "account_index": account_index,
+            "account_stuid": str(raw.get("account_stuid") or "").strip(),
             "goods_id": str(raw.get("goods_id") or "").strip(),
             "goods_name": str(raw.get("goods_name") or raw.get("name") or "").strip(),
             "icon": str(raw.get("icon") or ""),
@@ -237,12 +252,68 @@ def normalize_shop_exchange(config: dict[str, Any]) -> None:
             "region_name": str(raw.get("region_name") or "").strip(),
             "address_id": str(raw.get("address_id") or "").strip(),
             "last_result": str(raw.get("last_result") or ""),
+            # 最近一次兑换是否成功；None 表示还没执行过，界面靠它区分「已成功 / 失败 / 已错过」
+            "last_ok": raw["last_ok"] if isinstance(raw.get("last_ok"), bool) else None,
             "last_attempt_key": str(raw.get("last_attempt_key") or ""),
             "last_run": str(raw.get("last_run") or ""),
+            "auto_rolls": max(parse_int(raw.get("auto_rolls"), 0), 0),
         }
         if plan["goods_id"]:
             plans.append(plan)
     shop["plans"] = plans
+
+
+# 这几项只由服务端在执行兑换时写入。页面提交的配置可能是几秒前的旧快照，
+# 照单全收会把刚写好的执行结果、防重复触发的标记覆盖掉
+SHOP_PLAN_RUNTIME_FIELDS = ("last_result", "last_ok", "last_attempt_key", "last_run")
+# 结果属于某一个兑换时间点：用户把时间改了就是新的一轮，上一轮的结果不再适用
+SHOP_PLAN_RESULT_FIELDS = ("last_result", "last_ok", "last_run")
+
+
+def _plan_timestamp(plan: dict[str, Any]) -> int:
+    try:
+        return int(float(plan.get("exchange_at") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _plan_rolls(plan: dict[str, Any]) -> int:
+    return parse_int(plan.get("auto_rolls"), 0)
+
+
+def preserve_shop_plan_runtime(old_config: dict[str, Any], new_config: dict[str, Any]) -> None:
+    """页面保存的配置里，执行结果一类的字段以服务端为准：
+    页面拿到的可能是兑换完成之前的旧快照，不能把刚写进去的结果盖掉。"""
+    old_plans = {
+        plan.get("id"): plan
+        for plan in (old_config.get("shop_exchange") or {}).get("plans") or []
+        if isinstance(plan, dict) and plan.get("id")
+    }
+    for plan in (new_config.get("shop_exchange") or {}).get("plans") or []:
+        old = old_plans.get(plan.get("id"))
+        if not old:
+            continue
+        if _plan_rolls(old) > _plan_rolls(plan):
+            # 服务端在兑换失败后已经把时间顺延到了下一次，页面还停在顺延之前：
+            # 它带来的旧时间不是用户改的，整条以服务端为准，不然顺延会被改回去、结果也被清掉
+            plan["exchange_at"] = old.get("exchange_at", plan.get("exchange_at"))
+            plan["auto_rolls"] = old.get("auto_rolls", 0)
+        rescheduled = _plan_timestamp(old) != _plan_timestamp(plan)
+        if not rescheduled and old.get("last_ok") is True and plan.get("last_ok") is not True:
+            # 成功后的停用也是运行结果，旧页面不能随保存其他设置把计划重新打开。
+            plan["enable"] = old.get("enable", False)
+        for key in SHOP_PLAN_RUNTIME_FIELDS:
+            if rescheduled and key in SHOP_PLAN_RESULT_FIELDS:
+                plan[key] = None if key == "last_ok" else ""
+            else:
+                plan[key] = old.get(key, plan.get(key))
+
+
+def find_shop_plan(config: dict[str, Any], plan_id: str) -> dict[str, Any] | None:
+    for plan in (config.get("shop_exchange") or {}).get("plans") or []:
+        if isinstance(plan, dict) and plan.get("id") == plan_id:
+            return plan
+    return None
 
 
 def normalize_cloud_game_tokens(value: Any) -> dict[str, str]:
@@ -267,16 +338,57 @@ def normalize_cloud_game_enabled(value: Any) -> list[str]:
 
 PUSH_CHANNEL_FIELDS: dict[str, tuple[str, ...]] = {
     "pushplus": ("token", "topic"),
-    "qq": ("push_url", "access_token", "send_id", "msg_type"),
+    # Server酱³（sc3.ft07.com）：SendKey 形如 sctp1234tXXXX，uid 可留空（会从 SendKey 前缀解析）
+    "serverchan": ("sendkey", "uid"),
+    "qq": ("push_url", "access_token", "send_id", "msg_type", "protocol"),
+    # QQ 开放平台官方机器人：与上面的 onebot 版 qq 通道无关，
+    # user_openid / group_openid 只能通过 Web 控制台的「绑定」按钮获取
+    "qqbot": ("app_id", "client_secret", "user_openid", "group_openid", "message_format", "api_base"),
     "telegram": ("token", "chat_id", "api_url"),
     "dingrobot": ("webhook", "secret"),
-    "feishubot": ("webhook",),
-    "wecombot": ("webhook",),
+    "feishubot": ("webhook", "secret"),
+    "wecombot": ("webhook", "plain_text"),
     "email": ("smtp_host", "smtp_port", "smtp_user", "smtp_password", "mail_from", "mail_to", "smtp_ssl"),
+    "gotify": ("server", "token", "priority"),
+    # MeoW：接收人只由昵称确定，昵称就是路径参数
+    "meow": ("nickname",),
 }
 
+# 通道字段的默认值：取值等于默认值不算「已配置」。
+# Web 控制台的 app.js 里有一份对应的 pushChannelDefaults，测试会校验两边一致。
+PUSH_CHANNEL_DEFAULTS: dict[str, dict[str, Any]] = {
+    "qqbot": {"message_format": "text"},
+    "qq": {"protocol": "nap"},
+    "gotify": {"priority": 5},
+}
+
+
+def normalize_gotify_priority(value: Any) -> int:
+    """Gotify 优先级取 0-10 的整数；空值和非数字用默认值，越界按边界算。
+
+    不能用 `value or 默认值`：0 是合法的最低优先级，会被当成空值吞掉。
+    """
+    try:
+        priority = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return PUSH_CHANNEL_DEFAULTS["gotify"]["priority"]
+    return max(0, min(10, priority))
+
+
 def normalize_push_channels(push: dict[str, Any]) -> list[dict[str, Any]]:
-    allowed = {"pushplus", "telegram", "dingrobot", "feishubot", "wecombot", "email", "qq"}
+    allowed = {
+        "pushplus",
+        "serverchan",
+        "telegram",
+        "dingrobot",
+        "feishubot",
+        "wecombot",
+        "email",
+        "qq",
+        "qqbot",
+        "gotify",
+        "meow",
+    }
     raw_channels = push.get("channels")
     if not isinstance(raw_channels, list):
         raw_channels = []
@@ -294,13 +406,20 @@ def normalize_push_channels(push: dict[str, Any]) -> list[dict[str, Any]]:
             "provider": provider,
             "enable": parse_bool(raw.get("enable", push.get("enable", False))),
         }
+        defaults = PUSH_CHANNEL_DEFAULTS.get(provider, {})
         for field in PUSH_CHANNEL_FIELDS[provider]:
             if field == "smtp_port":
                 channel[field] = int(raw.get(field) or 465)
             elif field == "smtp_ssl":
                 channel[field] = parse_bool(raw.get(field, True))
+            elif field == "plain_text":
+                channel[field] = parse_bool(raw.get(field, False))
+            elif field == "message_format":
+                channel[field] = "markdown" if str(raw.get(field) or "").strip().lower() == "markdown" else "text"
+            elif field == "priority":
+                channel[field] = normalize_gotify_priority(raw.get(field))
             else:
-                channel[field] = str(raw.get(field) or "")
+                channel[field] = str(raw.get(field) or defaults.get(field, ""))
         if should_keep_push_channel(channel):
             channels.append(channel)
     return channels
@@ -310,11 +429,22 @@ def should_keep_push_channel(channel: dict[str, Any]) -> bool:
     if channel.get("enable"):
         return True
     provider = str(channel.get("provider") or "")
+    defaults = PUSH_CHANNEL_DEFAULTS.get(provider, {})
     for field in PUSH_CHANNEL_FIELDS.get(provider, ()):
         if field == "smtp_ssl":
             continue
+        if field == "plain_text":
+            if channel.get(field):
+                return True
+            continue
         if field == "smtp_port":
             if int(channel.get(field) or 465) != 465:
+                return True
+            continue
+        # 只有非默认取值才算「已配置」，避免默认的 message_format=text、priority=5 让空通道一直被保留
+        if field in defaults:
+            value = channel.get(field)
+            if value not in (None, "") and str(value) != str(defaults[field]):
                 return True
             continue
         if str(channel.get(field) or "").strip():
@@ -322,8 +452,14 @@ def should_keep_push_channel(channel: dict[str, Any]) -> bool:
     return False
 
 
+def default_captcha_channel(provider: str) -> dict[str, Any]:
+    if provider == "custom":
+        return {"provider": "custom", "enable": False, "url": "", "api_key": "", "timeout": 120}
+    return {"provider": "damagou", "enable": False, "userkey": "", "type": "", "timeout": 60}
+
+
 def normalize_captcha_channels(captcha: dict[str, Any]) -> list[dict[str, Any]]:
-    allowed = {"damagou"}
+    allowed = ("damagou", "custom")
     raw_channels = captcha.get("channels")
     if not isinstance(raw_channels, list):
         raw_channels = []
@@ -339,22 +475,27 @@ def normalize_captcha_channels(captcha: dict[str, Any]) -> list[dict[str, Any]]:
         if provider not in allowed or provider in seen:
             continue
         seen.add(provider)
+        default_timeout = default_captcha_channel(provider)["timeout"]
         try:
-            timeout = max(float(raw.get("timeout") or 60), 1)
+            timeout = max(float(raw.get("timeout") or default_timeout), 1)
             normalized_timeout: int | float = int(timeout) if timeout.is_integer() else timeout
         except (TypeError, ValueError):
-            normalized_timeout = 60
-        channels.append(
-            {
-                "provider": provider,
-                "enable": parse_bool(raw.get("enable", captcha.get("enable", False))),
-                "userkey": str(raw.get("userkey") or ""),
-                "type": str(raw.get("type") or ""),
-                "timeout": normalized_timeout,
-            }
-        )
-    if not any(channel["provider"] == "damagou" for channel in channels):
-        channels.append({"provider": "damagou", "enable": False, "userkey": "", "type": "", "timeout": 60})
+            normalized_timeout = default_timeout
+        channel: dict[str, Any] = {
+            "provider": provider,
+            "enable": parse_bool(raw.get("enable", captcha.get("enable", False))),
+        }
+        if provider == "custom":
+            channel["url"] = str(raw.get("url") or "").strip()
+            channel["api_key"] = str(raw.get("api_key") or "").strip()
+        else:
+            channel["userkey"] = str(raw.get("userkey") or "")
+            channel["type"] = str(raw.get("type") or "")
+        channel["timeout"] = normalized_timeout
+        channels.append(channel)
+    for provider in allowed:
+        if provider not in seen:
+            channels.append(default_captcha_channel(provider))
     return channels
 
 
@@ -372,14 +513,55 @@ def parse_int(value: Any, default: int = 0) -> int:
 
 
 def validate_unique_account_uids(config: dict[str, Any]) -> None:
-    seen: dict[str, int] = {}
+    # 国服和国际服是两套账号体系，UID 只在同一服务器内要求唯一
+    seen: dict[tuple[str, str], int] = {}
     for index, account in enumerate(config.get("accounts", []), start=1):
         uid = str(account.get("stuid") or "").strip()
         if not uid:
             continue
-        if uid in seen:
-            raise ValueError(f"UID {uid} 已存在于账号 {seen[uid]}，不能重复添加同一账号")
-        seen[uid] = index
+        key = (account_region(account), uid)
+        if key in seen:
+            raise ValueError(f"UID {uid} 已存在于账号 {seen[key]}，不能重复添加同一账号")
+        seen[key] = index
+
+
+def find_account_index_by_stuid(accounts: list[dict[str, Any]], stuid: str) -> int | None:
+    """按 stuid 找国服账号的下标。商店兑换是国服功能，国际服账号不参与。"""
+    stuid = str(stuid or "").strip()
+    if not stuid:
+        return None
+    for index, account in enumerate(accounts):
+        if account_region(account) == REGION_CN and str(account.get("stuid") or "").strip() == stuid:
+            return index
+    return None
+
+
+def bind_shop_plan_accounts(config: dict[str, Any]) -> None:
+    """让兑换计划跟着账号走，而不是跟着账号在列表里的下标走。
+
+    计划里的 account_index 只是账号列表下标，删除或重排账号后会悄悄指向另一个账号，
+    而 uid/region 仍是原账号的角色。这里按 account_stuid 重新算下标；
+    还没有 account_stuid 的旧计划按当前下标补上；找不到对应账号的计划直接停用。
+    stuid 存在凭证文件里，所以必须在凭证合并之后调用，否则会把所有计划都当成账号已删除。
+    """
+    accounts = config.get("accounts") or []
+    # 没有任何账号带 stuid（凭证文件缺失或都未登录）时没有可比对的标识，保持原样
+    if not any(str(account.get("stuid") or "").strip() for account in accounts):
+        return
+    plans = (config.get("shop_exchange") or {}).get("plans") or []
+    for plan in plans:
+        stuid = str(plan.get("account_stuid") or "").strip()
+        if not stuid:
+            index = plan.get("account_index", 0)
+            if isinstance(index, int) and 0 <= index < len(accounts) and account_region(accounts[index]) == REGION_CN:
+                plan["account_stuid"] = str(accounts[index].get("stuid") or "").strip()
+            continue
+        index = find_account_index_by_stuid(accounts, stuid)
+        if index is not None:
+            plan["account_index"] = index
+        elif plan.get("enable", True):
+            plan["enable"] = False
+            plan["last_result"] = "所属账号已删除或更换，计划已停用"
 
 
 def find_account(config: dict[str, Any], name: str | None = None) -> dict[str, Any]:
@@ -397,9 +579,14 @@ def find_account(config: dict[str, Any], name: str | None = None) -> dict[str, A
 def upsert_account(config: dict[str, Any], name: str, data: dict[str, Any]) -> dict[str, Any]:
     accounts = config.setdefault("accounts", [])
     new_uid = str(data.get("stuid") or "").strip()
+    new_region = normalize_region(data.get("region"))
     if new_uid:
         for account in accounts:
-            if account.get("name") != name and str(account.get("stuid") or "").strip() == new_uid:
+            if (
+                account.get("name") != name
+                and account_region(account) == new_region
+                and str(account.get("stuid") or "").strip() == new_uid
+            ):
                 raise ValueError(f"UID {new_uid} 已存在，不能重复添加同一账号")
     for account in accounts:
         if account.get("name") == name:
